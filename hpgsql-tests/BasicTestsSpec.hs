@@ -141,7 +141,7 @@ queryMWithismatchInNumberOfColumns conn = do
     (toMonadicRowDecoder $ rowDecoder @(Only Int))
     conn
     "select 1, 2"
-    `shouldThrow` irrecoverableErrorWithMsg "Query result contains 2 columns but the row parser only consumed 1"
+    `shouldThrow` irrecoverableErrorWithMsg "User-supplied row decoder succeeded in decoding bytes from PostgreSQL's response, but it either decoded fewer or more bytes than it should have given each individual row"
 
 queryMWithismatchInTypesOfColumns :: HPgConnection -> IO ()
 queryMWithismatchInTypesOfColumns conn = do
