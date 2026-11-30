@@ -29,7 +29,6 @@ module Hpgsql.SimpleParser
   )
 where
 
-import Control.Applicative (Alternative (..))
 import Data.Int (Int16, Int32, Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
@@ -43,12 +42,6 @@ data ParseResult a
   = ParseFail !String
   | ParseOk !a ByteStringIdx
   deriving stock (Show)
-
-instance Functor ParseResult where
-  {-# INLINE fmap #-}
-  fmap f pr = case pr of
-    ParseOk v idx -> ParseOk (f v) idx
-    ParseFail err -> ParseFail err
 
 -- | A parser that consumes a strict 'PinnedByteArray'.
 newtype Parser a = Parser
@@ -74,14 +67,6 @@ instance Applicative Parser where
       ParseFail err -> ParseFail err
       ParseOk a idx'' -> ParseOk (f a) idx''
   {-# INLINE (<*>) #-}
-
-instance Alternative Parser where
-  empty = fail "empty Alternative"
-  {-# INLINE empty #-}
-  Parser p1 <|> Parser p2 = Parser $ \idx bs -> case p1 idx bs of
-    ParseFail _ -> p2 idx bs
-    r -> r
-  {-# INLINE (<|>) #-}
 
 instance Monad Parser where
   return = pure
