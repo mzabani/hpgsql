@@ -285,11 +285,14 @@ takeWholeDataRow fieldsParser = Parser $ \idx bs ->
 {-# INLINE takeWholeDataRow #-}
 
 parseMany :: Parser a -> Parser [a]
-parseMany p = Parser $ \idx' bs -> go idx' bs
+parseMany p = Parser $ \idx' bs -> go idx' bs id
   where
-    go !idx !bs = case parseOnlyOffset p idx bs of
-      ParseOk row unconsumedIdx -> let s = go unconsumedIdx bs in (row :) <$> s
-      ParseFail _ -> ParseOk [] idx
+    go !idx !bs !acc = case parseOnlyOffset p idx bs of
+      -- We use the difflist trick to make `go` tail-recursive.
+      -- Other implementations of this perform just as well in our
+      -- benchmarks, however.
+      ParseOk row unconsumedIdx -> go unconsumedIdx bs (acc . (row :))
+      ParseFail _ -> ParseOk (acc []) idx
 {-# INLINE parseMany #-}
 
 parseAtLeastOne :: Parser a -> Parser (NonEmpty a)
