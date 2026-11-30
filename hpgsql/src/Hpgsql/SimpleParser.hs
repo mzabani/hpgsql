@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -ddump-simpl -dsuppress-coercions -dsuppress-module-prefixes -dsuppress-type-applications -ddump-to-file #-}
+
 -- |
 -- An attoparsec-like parser for 'PinnedByteArray'.
 module Hpgsql.SimpleParser
@@ -9,7 +11,7 @@ module Hpgsql.SimpleParser
     takeInt16BE,
     takeInt32BE,
     takeInt64BE,
-    parseManyRows,
+    parseAtLeastOne,
     skip,
     takeInt64BEWithFieldLength,
     takeInt32BEWithFieldLength,
@@ -19,13 +21,16 @@ module Hpgsql.SimpleParser
     takeFloatBEWithFieldLength,
     peekInt32BE,
     takeUtf8Text,
+    takeWord8,
     takeWord64BE,
     takeWord8WithFieldLength,
+    takeDataRow,
+    takeWholeDataRow,
   )
 where
 
-import Control.Applicative (Alternative (..))
 import Data.Int (Int16, Int32, Int64)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import Data.Word (Word32, Word64, Word8)
 import GHC.Float (castWord32ToFloat, castWord64ToDouble)
@@ -35,7 +40,7 @@ import Prelude hiding (take)
 
 data ParseResult a
   = ParseFail !String
-  | ParseOk !a !ByteStringIdx
+  | ParseOk !a ByteStringIdx
   deriving stock (Show)
 
 -- | A parser that consumes a strict 'PinnedByteArray'.
@@ -62,14 +67,6 @@ instance Applicative Parser where
       ParseFail err -> ParseFail err
       ParseOk a idx'' -> ParseOk (f a) idx''
   {-# INLINE (<*>) #-}
-
-instance Alternative Parser where
-  empty = fail "empty Alternative"
-  {-# INLINE empty #-}
-  Parser p1 <|> Parser p2 = Parser $ \idx bs -> case p1 idx bs of
-    ParseFail _ -> p2 idx bs
-    r -> r
-  {-# INLINE (<|>) #-}
 
 instance Monad Parser where
   return = pure
@@ -246,15 +243,49 @@ takeDataRow = Parser $ \idx bs -> case PBA.decodeDataRow idx bs of
   Left err -> ParseFail err
   Right idxRest -> ParseOk () idxRest
 
--- | Parses as many PG rows as there are available, returns the
--- number of rows parsed.
-parseManyRows :: Parser Int
-parseManyRows = Parser $ \idx' bs' -> go idx' bs' 0
+-- | Takes a (typically user-defined) row parser that parses only fields
+-- and returns a parser for a full/whole postgres Data Row message, also asserting
+-- that all the bytes (not less, not more) of each message are correctly decoded
+-- or failing otherwise.
+takeWholeDataRow :: Parser a -> Parser a
+takeWholeDataRow fieldsParser = Parser $ \idx bs ->
+  case dataRowHeaderParser idx bs of
+    Left err -> ParseFail err
+    Right msgLen ->
+      let idx' = idx + 7
+       in case parseOnlyOffset fieldsParser idx' bs of
+            ParseFail err -> ParseFail err
+            ParseOk row idx'' ->
+              if msgLen - 6 == idx''.idx - idx'.idx
+                then ParseOk row idx''
+                else ParseFail "User-supplied row decoder succeeded in decoding bytes from PostgreSQL's response, but it either decoded fewer or more bytes than it should have given each individual row"
   where
-    go !idx !bs !nParsedSoFar = case parseOnlyOffset takeDataRow idx bs of
-      ParseOk _ unconsumedIdx -> go unconsumedIdx bs (nParsedSoFar + 1)
-      ParseFail _ -> ParseOk nParsedSoFar idx
-{-# INLINE parseManyRows #-}
+    dataRowHeaderParser :: ByteStringIdx -> PinnedByteArray -> Either String Int
+    dataRowHeaderParser idx pba = do
+      let mHeader = PBA.takePgMessageIdentAndLenStrict idx pba
+      case mHeader of
+        Just ('D', msgLen) -> Right $ fromIntegral msgLen
+        Just _ -> Left "Not a DataRow"
+        Nothing -> Left "Insufficient bytes for a DataRow"
+{-# INLINE takeWholeDataRow #-}
+
+parseMany :: Parser a -> Parser [a]
+parseMany p = Parser $ \idx' bs -> go idx' bs id
+  where
+    go !idx !bs !acc = case parseOnlyOffset p idx bs of
+      -- We use the difflist trick to make `go` tail-recursive.
+      -- Other implementations of this perform just as well in our
+      -- benchmarks, however.
+      ParseOk row unconsumedIdx -> go unconsumedIdx bs (acc . (row :))
+      ParseFail _ -> ParseOk (acc []) idx
+{-# INLINE parseMany #-}
+
+parseAtLeastOne :: Parser a -> Parser (NonEmpty a)
+parseAtLeastOne p = do
+  firstEl <- p
+  others <- parseMany p
+  pure (firstEl :| others)
+{-# INLINE parseAtLeastOne #-}
 
 -- | Succeeds only when the input has been fully consumed.
 endOfInput :: Parser ()

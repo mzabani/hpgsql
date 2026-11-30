@@ -55,7 +55,6 @@ module Hpgsql.Internal.PinnedByteArray
     fromStrict,
     lazyLength,
     length,
-    splitAt,
     take,
     takePgMessageIdentAndLen,
     toByteString,
@@ -77,6 +76,7 @@ module Hpgsql.Internal.PinnedByteArray
     encodeInt16BE,
     encodePgBoolean,
     decodeDataRow,
+    takePgMessageIdentAndLenStrict,
   )
 where
 
@@ -174,12 +174,21 @@ unsafeToUtf8Text :: ByteStringIdx -> Int -> PinnedByteArray -> Either String Tex
 unsafeToUtf8Text idx desiredLen pba@(PinnedByteArray {}) = let !(PinnedByteArray start arrLen arr#) = copyStrictSlice idx.idx desiredLen (fromStrict pba) in if arrLen /= desiredLen then Left "Insufficient bytes in buffer in unsafeToUtf8Text" else Right $ Text (ByteArray arr#) start arrLen
 
 takePgMessageIdentAndLen :: LazyPinnedByteArray -> Maybe (Char, Int32)
-takePgMessageIdentAndLen lpba@(LazyPinnedByteArray len _) =
-  if len >= 5
+takePgMessageIdentAndLen lpba@(LazyPinnedByteArray _ pbas) =
+  let strictPba = case pbas of
+        [singlePba] -> singlePba
+        _ -> copyStrictSlice 0 5 lpba
+   in takePgMessageIdentAndLenStrict 0 strictPba
+
+{-# INLINE takePgMessageIdentAndLenStrict #-}
+takePgMessageIdentAndLenStrict :: ByteStringIdx -> PinnedByteArray -> Maybe (Char, Int32)
+takePgMessageIdentAndLenStrict idx@(ByteStringIdx (I# idx#)) (PinnedByteArray (I# start#) len arr#) =
+  if len - idx.idx >= 5
     then
-      let !(PinnedByteArray (I# start) _ arr#) = copyStrictSlice 0 5 lpba
-       in Just (C# (indexWord8ArrayAsChar# arr# start), fromIntegral $ fromBigEndian32 $ W32# (indexWord8ArrayAsWord32# arr# (start +# 1#)))
+      Just (C# (indexWord8ArrayAsChar# arr# (start# +# idx#)), fromIntegral $ fromBigEndian32 $ W32# (indexWord8ArrayAsWord32# arr# (start# +# idx# +# 1#)))
     else Nothing
+
+{-# INLINE drop #-}
 
 -- | Drops the next `n` bytes.
 drop :: Int -> PinnedByteArray -> PinnedByteArray
@@ -188,6 +197,8 @@ drop (max 0 -> n) (PinnedByteArray start len arr#) =
     then emptyPBA
     else
       PinnedByteArray (start + n) (len - n) arr#
+
+{-# INLINE take #-}
 
 -- | Takes the first `n` bytes.
 take :: Int -> PinnedByteArray -> PinnedByteArray
@@ -221,9 +232,6 @@ copyStrictSlice (max 0 -> skip) (max 0 -> n') (LazyPinnedByteArray totalLen' (re
               when (toCopy < 0) $ error "toCopy < 0 should be impossible"
               go (offset + toCopy) (skipLeft - toSkipSrc) (nLeft - toCopy) rest
         fromIntegral <$> go 0 skip n chunks
-
-splitAt :: Int -> PinnedByteArray -> (PinnedByteArray, PinnedByteArray)
-splitAt n pba = (take n pba, drop n pba)
 
 length :: PinnedByteArray -> Int
 length (PinnedByteArray _ len _) = len

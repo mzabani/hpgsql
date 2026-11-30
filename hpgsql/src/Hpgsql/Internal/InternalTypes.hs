@@ -363,6 +363,8 @@ data NoData = NoData
 newtype RowDescription = RowDescription {resultColumnTypes :: [(Text, Oid)]}
   deriving stock (Show)
 
+-- | Received from postgres when it's start time for the frontend to send COPY data,
+-- or a CopyFail.
 data CopyInResponse = CopyInResponse
   deriving stock (Show)
 

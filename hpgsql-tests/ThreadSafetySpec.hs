@@ -416,7 +416,7 @@ queryThatErrorsDueToBadFromPgFieldImplementation1 :: Bool -> HPgConnection -> IO
 queryThatErrorsDueToBadFromPgFieldImplementation1 cancelQueryExplicitly conn = do
   tid <- myThreadId
   queryWith (rowDecoder @(Only Bool)) conn "SELECT CASE WHEN x >= 300 THEN NULL::boolean ELSE TRUE END FROM generate_series(1,100000) q(x)"
-    `shouldThrow` irrecoverableErrorWithMsg "Failed parsing a row"
+    `shouldThrow` irrecoverableErrorWithMsg "Cannot decode SQL null as the Haskell Bool type. Use a `Maybe Bool`"
 
   -- We have automatic cancellation when the same thread (see Note [`timeout` uses the same ThreadId]) tries to run
   -- a query before finishing to consume the results of an earlier query,
@@ -429,7 +429,7 @@ queryThatErrorsDueToBadFromPgFieldImplementation2 :: Bool -> HPgConnection -> IO
 queryThatErrorsDueToBadFromPgFieldImplementation2 cancelQueryExplicitly conn = do
   -- A streaming variant that only throws in later elements of the stream, since that can render internal and naive exception-catching moot
   res <- querySWith (rowDecoder @(Only Bool)) conn "SELECT CASE WHEN x >= 300 THEN NULL::boolean ELSE TRUE END FROM generate_series(1,10000000) q(x)"
-  S.effects res `shouldThrow` irrecoverableErrorWithMsg "Failed parsing a row"
+  S.effects res `shouldThrow` irrecoverableErrorWithMsg "Cannot decode SQL null as the Haskell Bool type. Use a `Maybe Bool`"
   -- We have automatic cancellation when the same thread (see Note [`timeout` uses the same ThreadId]) tries to run
   -- a query before finishing to consume the results of an earlier query,
   -- but we don't promise users they can do this after an IrrecoverableHpgsqlError.

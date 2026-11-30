@@ -333,6 +333,13 @@ main = do
           bench ("postgresql-simple Record fold (" ++ show n ++ " rows, Generically derived row decoder)") $
             withMultipleConnections numConcurrentConnections pgSimpleConnect PGSimple.close $ \pgSimpleConn -> do
               PGSimple.fold pgSimpleConn sql17Simple (PGSimple.Only n) () (\() (!_ :: BenchRow) -> pure ())
+    describe "Parsing 1-column rows in streaming fashion" $ do
+      it ("hpgsql Int Stream (" ++ show n ++ " rows)") $
+        void $
+          bench ("hpgsql Int Stream (" ++ show n ++ " rows)") $
+            withMultipleConnections numConcurrentConnections hpgsqlConnect Hpgsql.Connection.closeGracefully $ \conn -> do
+              res <- Hpgsql.querySWith (Hpgsql.rowDecoder @(Hpgsql.Only Int)) conn (Hpgsql.mkQuery "SELECT g FROM generate_series(1,$1) g" (Hpgsql.Only n))
+              S.effects res
     describe "COPY FROM STDIN" $ do
       (conn, pgSimpleConn) <- runIO $ do
         hpgsqlConnInfo <- testConnInfo

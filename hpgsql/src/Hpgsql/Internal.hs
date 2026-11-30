@@ -113,7 +113,7 @@ import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Concurrent.STM (STM, TVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception.Safe (Exception (..), MonadThrow, SomeException, bracket, bracketOnError, finally, handleJust, mask, mask_, onException, throw, toException, tryJust)
-import Control.Monad (forM, forM_, join, replicateM, unless, void, when)
+import Control.Monad (forM, forM_, join, unless, void, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Data (Proxy (..))
@@ -137,7 +137,7 @@ import qualified Hpgsql.Builder as Builder
 import Hpgsql.Encoding.Internal (FieldInfo (..), FromPgRow (..), RowDecoder (..), RowEncoder (..), ToPgRow (..))
 import Hpgsql.Encoding.RowDecoderMonadic (ConversionState (..), RowDecoderMonadic (..))
 import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PostgresError (..), Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
-import Hpgsql.Internal.PinnedByteArray (LazyPinnedByteArray, PinnedByteArray, takePgMessageIdentAndLen)
+import Hpgsql.Internal.PinnedByteArray (LazyPinnedByteArray, takePgMessageIdentAndLen)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Hpgsql.Locking (getMyWeakThreadId, withMutex)
 import Hpgsql.Msgs (AuthenticationMethod (..), AuthenticationResponse (..), BackendKeyData (..), Bind (..), CancelRequest (..), CopyData (..), CopyDone (..), Describe (..), Execute (..), FromPgMessage (..), NoticeResponse (..), ParameterStatus (..), Parse (..), PasswordMessage (..), PgMsgParser (..), SASLInitialResponse (..), SASLResponse (..), StartupMessage (..), Sync (..), Terminate (..), ToPgMessage (..), parsePgMessage)
@@ -506,7 +506,7 @@ receiveNextMsgWithMaskedContinuation conn parser f =
     Left (msgIdentChar, mPgError) -> throw IrrecoverableHpgsqlError {hpgsqlDetails = "Could not parse postgres message with ident char " <> Text.pack (show msgIdentChar) <> ". This is an internal error in Hpgsql. Please report it.", innerException = toException <$> mPgError, relatedStatement = Nothing}
 
 data ReceiveWhat a b where
-  ReceiveDataRows :: ReceiveWhat DataRow (PinnedByteArray, Int)
+  ReceiveDataRows :: ByteString -> Parser.Parser a -> ReceiveWhat [a] (Maybe (NonEmpty a))
   ReceiveArbitraryMsg :: PgMsgParser a -> (Either (Char, Maybe PostgresError) a -> STM b) -> ReceiveWhat a b
 
 -- | Masks asynchronous exceptions in between the moment the message is extracted from
@@ -522,7 +522,7 @@ receiveNextMsgWithMaskedContinuationButDontThrowOnParsingFailure conn parser f =
 -- This is important for control messages (i.e. not `DataRow`) because if you extract a
 -- message from the buffer, you must be able to update the connection's internal state,
 -- lest it will be left in a very broken place.
-receiveNextMsgGeneric :: (Show a) => HPgConnection -> ReceiveWhat a b -> IO b
+receiveNextMsgGeneric :: HPgConnection -> ReceiveWhat a b -> IO b
 receiveNextMsgGeneric conn@HPgConnection {socket, recvBuffer} receiveWhat = do
   -- We need to preserve the invariant that the internal buffer's first byte is
   -- always the first byte of a valid Message while keeping this function
@@ -581,20 +581,23 @@ receiveNextMsgGeneric conn@HPgConnection {socket, recvBuffer} receiveWhat = do
                 let mPgError = mkPostgresError "" <$> parsePgMessage msgIdentChar fullMsg (msgParser @ErrorResponse)
                 fmap (nowBuf,) $ Just <$> STM.atomically (onNotAnyReasonableMsg (msgIdentChar, mPgError))
       case receiveWhat of
-        ReceiveDataRows ->
+        ReceiveDataRows queryText rowDec ->
           -- Parse as many DataRows as we can to do as much work as we can per buffer "churn"
           let strictNowBuf = PBA.toStrict nowBuf
-           in case Parser.parseOnly Parser.parseManyRows strictNowBuf of
-                Parser.ParseOk nRowsParsed unconsumedBufferBegin | nRowsParsed > 0 -> do
-                  let (msgs, unconsumedBuffer) = PBA.splitAt unconsumedBufferBegin.idx strictNowBuf
-                  debugPrint $ "Received " ++ show nRowsParsed ++ " messages with total length " ++ show (PBA.length msgs)
-                  pure (PBA.fromStrict unconsumedBuffer, Just (msgs, nRowsParsed))
-                _ -> handleUnexpectedMsg $ const $ pure (PBA.emptyPBA, 0) -- No error when we stop receiving DataRows, only emptiness
+           in case Parser.parseOnly (Parser.parseAtLeastOne rowDec) strictNowBuf of
+                Parser.ParseOk rows unconsumedBufferBegin -> do
+                  let unconsumedBuffer = PBA.drop unconsumedBufferBegin.idx strictNowBuf
+                  debugPrint $ "Received " ++ show (NE.length rows) ++ " rows"
+                  pure (PBA.fromStrict unconsumedBuffer, Just (Just rows))
+                Parser.ParseFail err ->
+                  -- This could still be the user-supplied parser is wrong, and yet there are still
+                  -- rows to be decoded. In that case, we throw.
+                  case Parser.parseOnly Parser.takeDataRow strictNowBuf of
+                    Parser.ParseOk () _ -> throwIrrecoverableErrorWithStatement queryText (Text.pack err)
+                    Parser.ParseFail _ -> handleUnexpectedMsg $ const $ pure Nothing -- No error when we stop receiving DataRows, only emptiness
         ReceiveArbitraryMsg parser f ->
           case parsePgMessage msgIdentChar fullMsg parser of
-            Just msg -> do
-              debugPrint $ "Received " ++ show msg
-              fmap (bufferWithoutMsg,) $ Just <$> STM.atomically (f (Right msg))
+            Just msg -> fmap (bufferWithoutMsg,) $ Just <$> STM.atomically (f (Right msg))
             Nothing -> handleUnexpectedMsg (f . Left)
 
     -- \| Appends into the internal buffer by reading from the socket
@@ -858,11 +861,7 @@ queryInError QueryState {responseMsgsState} = case responseMsgsState of
   ReadyForQueryReceived (Left ErrorResponse {}) _ -> True
   _ -> False
 
--- | A sequence of all the bytes of one or more DataRow messages and the total
--- number of DataRow messages.
-newtype DataRows = DataRows (PinnedByteArray, Int)
-
--- | After sending one or more queries to the backend, run this function for each query to fetch that query's results.
+-- | After sending a pipeline of queries to the backend, run this function for each query to fetch that query's results.
 -- You must call the returned IO function and consume the returned Stream completely until you get to the
 -- `Either ErrorResponse CommandComplete` object.
 -- For non-row returning statements like INSERT, DELETE, and UPDATE, the returned Stream will be empty but the execution status
@@ -874,36 +873,40 @@ newtype DataRows = DataRows (PinnedByteArray, Int)
 consumeResults ::
   HPgConnection ->
   QueryId ->
-  IO (Maybe (Either3 NoData RowDescription CopyInResponse), Stream (Of DataRows) IO (Either ErrorResponse CommandComplete))
-consumeResults conn qryId = do
+  -- | Builds a row decoder in IO so it can throw exceptions when receiving an unexpected message
+  (Either3 NoData RowDescription CopyInResponse -> IO (Parser.Parser a)) ->
+  IO (Stream (Of (NonEmpty a)) IO (Either ErrorResponse CommandComplete))
+consumeResults conn qryId rowDec = do
   -- debugPrint "++++ Inside consumeResults"
   -- We assume it's possible to receive a DataRow here even in the first call because `consumeResults`
   -- can be used to drain results or orphaned queries/pipelines that had been partially consumed.
   -- We could have two different functions - one for draining and another for consuming results -, but
   -- that's more code paths to test, with draining very rarely exercised.
   thisThreadId <- getMyWeakThreadId
-  let receiveUntilTimeToReceiveRows :: IO (Maybe (Either3 NoData RowDescription CopyInResponse), Either3 ErrorResponse (Maybe DataRow) CommandComplete)
+  let receiveUntilTimeToReceiveRows :: IO (Either3 ErrorResponse (Maybe DataRow, Either3 NoData RowDescription CopyInResponse) CommandComplete)
       receiveUntilTimeToReceiveRows = do
         nextMsg <- receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId
         case nextMsg of
-          (Just (RespDataRow dr), RowDescriptionOrNoDataOrCopyInResponseReceived noDataOrRowDesc) -> pure (Just noDataOrRowDesc, Middle3 $ Just dr)
+          (Just (RespDataRow dr), RowDescriptionOrNoDataOrCopyInResponseReceived noDataOrRowDesc) -> pure $ Middle3 (Just dr, noDataOrRowDesc)
           (Just (RespDataRow _), _) -> throwIrrecoverableError "Impossible: Got DataRow but did not have RowDescOrNoData before?"
-          (_, ErrorResponseReceived mNoDataOrRowDesc err) -> pure (mNoDataOrRowDesc, Left3 err)
-          (_, CommandCompleteReceived noDataOrRowDesc cmd) -> pure (Just noDataOrRowDesc, Right3 cmd)
-          (_, RowDescriptionOrNoDataOrCopyInResponseReceived noDataOrRowDesc) -> pure (Just noDataOrRowDesc, Middle3 Nothing)
+          (_, ErrorResponseReceived _mNoDataOrRowDesc err) -> pure $ Left3 err
+          (_, CommandCompleteReceived _noDataOrRowDesc cmd) -> pure $ Right3 cmd
+          (_, RowDescriptionOrNoDataOrCopyInResponseReceived noDataOrRowDesc) -> pure $ Middle3 (Nothing, noDataOrRowDesc)
           (_, ParseCompleteReceived _) -> receiveUntilTimeToReceiveRows
           (_, BindCompleteReceived _) -> receiveUntilTimeToReceiveRows
-          (_, ReadyForQueryReceived errOrCmd _) -> pure (Nothing, either Left3 Right3 errOrCmd)
+          (_, ReadyForQueryReceived errOrCmd _) -> pure $ either Left3 Right3 errOrCmd
           (_, NoMsgsReceived) -> receiveUntilTimeToReceiveRows -- TODO: This should be unreachable
   firstMsg <- receiveUntilTimeToReceiveRows
   case firstMsg of
-    (mERowDesc, Left3 err) -> do
+    Left3 err -> do
       receiveReadyForQueryIfNecessary thisThreadId
-      pure (mERowDesc, pure $ Left err)
-    (mERowDesc, Right3 cmd) -> do
+      pure (pure $ Left err)
+    Right3 cmd -> do
       receiveReadyForQueryIfNecessary thisThreadId
-      pure (mERowDesc, pure $ Right cmd)
-    (mERowDesc, Middle3 mDataRow) -> do
+      pure (pure $ Right cmd)
+    Middle3 (mDataRow, eRowDesc) -> do
+      finalDecoder <- rowDec eRowDesc
+      qText <- lookupQueryText conn qryId
       let allOtherRows =
             S.unfold
               ( \() -> do
@@ -922,10 +925,10 @@ consumeResults conn qryId = do
                   qryState <- STM.atomically $ getQueryStateIfSafeToReceiveMsg qryId thisThreadId conn.internalConnectionState
                   when (queryComplete qryState || queryInError qryState) $ throwIrrecoverableError "Cannot receive rows of a query that has already failed or completed"
 
-                  mRow@(_, nRows) <- receiveNextMsgGeneric conn ReceiveDataRows
-                  if nRows > 0
-                    then pure $ Right (DataRows mRow :> ())
-                    else do
+                  mRows <- receiveNextMsgGeneric conn (ReceiveDataRows qText finalDecoder)
+                  case mRows of
+                    Just rows -> pure $ Right (rows :> ())
+                    Nothing -> do
                       stateAfterNextMsg <- snd <$> receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId
                       case stateAfterNextMsg of
                         ErrorResponseReceived _ err -> do
@@ -941,8 +944,10 @@ consumeResults conn qryId = do
           finalStream = case mDataRow of
             Nothing -> allOtherRows
             Just dr ->
-              DataRows (dr.fullDataRow, 1) `S.cons` allOtherRows
-      pure (mERowDesc, finalStream)
+              case Parser.parseOnly (finalDecoder <* Parser.endOfInput) dr.fullDataRow of
+                Parser.ParseOk decodedRow _ -> NE.singleton decodedRow `S.cons` allOtherRows
+                Parser.ParseFail err -> S.effect $ throwIrrecoverableErrorWithStatement qText (Text.pack err)
+      pure finalStream
   where
     receiveReadyForQueryIfNecessary :: WeakThreadId -> IO ()
     receiveReadyForQueryIfNecessary thisThreadId = void $ receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId
@@ -973,7 +978,7 @@ execute_ conn qry = void $ execute conn qry
 consumeResultsIgnoreRows :: HPgConnection -> QueryId -> IO Int64
 consumeResultsIgnoreRows conn qryId = do
   qText <- lookupQueryText conn qryId
-  (_mRowDesc, resultsStream) <- consumeResults conn qryId
+  resultsStream <- consumeResults conn qryId (const $ pure Parser.takeDataRow)
   results <- S.effects resultsStream
   case results of
     Left err -> throwPostgresError qText err
@@ -1203,7 +1208,7 @@ cancelActiveStatement conn@HPgConnection {connOpts} onlyDrainNotCancel = do
       -- debugPrint $ "Draining " ++ show queriesToDrain
       let drainUntilError [] = pure ()
           drainUntilError (q : qs) = do
-            (_, res) <- consumeResults conn q
+            res <- consumeResults conn q (const $ pure Parser.takeDataRow)
             eErrorOrCmdComplete <- S.effects res
             -- If we get an error, we cannot continue to consume the results
             -- of other queries as the whole pipeline is trashed
@@ -1417,53 +1422,39 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
 
 data WhichRowDecoder a = ApplicativeRowDecoder !(RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
 
-consumeStreamingResults :: WhichRowDecoder a -> HPgConnection -> QueryId -> Stream (Of a) IO ()
+consumeStreamingResults :: forall a. WhichRowDecoder a -> HPgConnection -> QueryId -> Stream (Of a) IO ()
 consumeStreamingResults rp conn qryId = S.effect $ do
   qText <- lookupQueryText conn qryId
-  (mERowDesc, rowsStream) <- consumeResults conn qryId
-  case mERowDesc of
-    Nothing -> do
-      -- This is likely an error that happened when binding parameters (e.g. more/fewer params necessary than were sent)
-      -- or a query that has no parameters and fails very early (e.g. "SELECT 1/0")
-      rowCount :> res <- S.length rowsStream
-      when (rowCount > 0) $ throwIrrecoverableErrorWithStatement qText "Bug in Hpgsql. We didn't get either NoData or RowDescription, so we assumed there was an error binding the query, but we got more than 0 rows in results"
-      case res of
-        Left err -> throwPostgresError qText err
-        Right _cmd -> throwIrrecoverableErrorWithStatement qText "Bug in Hpgsql. We didn't get either NoData or RowDescription, so we assumed there was an error binding the query, but we then received a CommandComplete."
-    Just (Left3 _noData) -> throwIrrecoverableErrorWithStatement qText "You have sent a count-returning query but expected it to be a rows-returning query. This is not supported."
-    Just (Right3 _copyInResponse) -> throwIrrecoverableErrorWithStatement qText "You have sent a COPY FROM STDIN query but expected it to be a rows-returning query. This is not supported."
-    Just (Middle3 (RowDescription coltypes)) -> do
-      encodingContext <- readMVar conn.encodingContext
-      let numResultColumns = length coltypes
-          mkColInfo (colName, oid) = FieldInfo oid (Just colName) encodingContext
-          colInfos = map mkColInfo coltypes
-      !rowparser <- case rp of
-        ApplicativeRowDecoder (RowDecoder rparser rtypecheck expectedNumCols) -> do
-          let typecheckedColInfos = rtypecheck colInfos
-          unless (numResultColumns == expectedNumCols) $ throwIrrecoverableErrorWithStatement qText $ "Query result contains " <> Text.pack (show numResultColumns) <> " columns but row parser expected " <> Text.pack (show expectedNumCols)
-          unless (all snd typecheckedColInfos) $ throwIrrecoverableErrorWithStatement qText "Query result column types do not match expected column types"
-          pure $ Parser.skip 7 *> rparser colInfos -- Skip msg ident., length, number of columns, then parse fields
-        MonadicRowDecoder (RowDecoderMonadic rparser) ->
-          pure $
-            Parser.skip 7 *> do
-              (row, numColsParsed) <- rparser ConversionState {colsLeftToParse = colInfos}
-              unless (numColsParsed == numResultColumns) $
-                fail $
-                  "Query result contains " ++ show numResultColumns ++ " columns but the row parser only consumed " ++ show numColsParsed
-              pure row
-      pure $ do
-        errOrCmdComplete <-
-          S.concat $
-            S.mapM
-              ( \(DataRows (rowColumnData, nRows)) ->
-                  case Parser.parseOnly (replicateM nRows rowparser <* Parser.endOfInput) rowColumnData of
-                    Parser.ParseOk rows _ -> pure rows
-                    Parser.ParseFail err -> throwIrrecoverableErrorWithStatement qText $ "Failed parsing a row: " <> Text.pack (show err)
-              )
-              rowsStream
-        S.effect $ case errOrCmdComplete of
-          Left err -> throwPostgresError qText err
-          Right _cmdComplete -> pure mempty
+  rowsStream <- consumeResults conn qryId (buildRowDecoder qText)
+  pure $ do
+    errOrCmdComplete <- S.concat rowsStream
+    S.effect $ case errOrCmdComplete of
+      Left err -> throwPostgresError qText err
+      Right _cmdComplete -> pure mempty
+  where
+    buildRowDecoder :: ByteString -> Either3 NoData RowDescription CopyInResponse -> IO (Parser.Parser a)
+    buildRowDecoder qText mERowDesc =
+      case mERowDesc of
+        Left3 _noData -> throwIrrecoverableErrorWithStatement qText "You have sent a count-returning query but expected it to be a rows-returning query. This is not supported."
+        Right3 _copyInResponse -> throwIrrecoverableErrorWithStatement qText "You have sent a COPY FROM STDIN query but expected it to be a rows-returning query. This is not supported."
+        Middle3 (RowDescription coltypes) -> do
+          encodingContext <- readMVar conn.encodingContext
+          let numResultColumns = length coltypes
+              mkColInfo (colName, oid) = FieldInfo oid (Just colName) encodingContext
+              colInfos = map mkColInfo coltypes
+          case rp of
+            ApplicativeRowDecoder (RowDecoder rparser rtypecheck expectedNumCols) -> do
+              let typecheckedColInfos = rtypecheck colInfos
+              unless (numResultColumns == expectedNumCols) $ throwIrrecoverableErrorWithStatement qText $ "Query result contains " <> Text.pack (show numResultColumns) <> " columns but row parser expected " <> Text.pack (show expectedNumCols)
+              unless (all snd typecheckedColInfos) $ throwIrrecoverableErrorWithStatement qText "Query result column types do not match expected column types"
+              pure $ Parser.takeWholeDataRow (rparser colInfos)
+            MonadicRowDecoder (RowDecoderMonadic rparser) ->
+              pure $ do
+                (!row, !numColsParsed) <- Parser.takeWholeDataRow $ rparser ConversionState {colsLeftToParse = colInfos}
+                unless (numColsParsed == numResultColumns) $
+                  fail $
+                    "Query result contains " ++ show numResultColumns ++ " columns but the row parser only consumed " ++ show numColsParsed
+                pure row
 
 -- | Fetches any number of rows from a query.
 --
@@ -1720,11 +1711,15 @@ copyEndInternal conn qryId = do
           _ -> throwIrrecoverableError "putCopyEnd called but there was no active COPY statement"
     )
   qText <- lookupQueryText conn qryId
-  (_, stream) <- consumeResults conn qryId
+  stream <- consumeResults conn qryId (onlyCopyEnd qText)
   res <- S.effects stream
   case res of
     Left err -> throwPostgresError qText err
     Right (CommandComplete n) -> pure n
+  where
+    onlyCopyEnd :: ByteString -> Either3 NoData RowDescription CopyInResponse -> IO (Parser.Parser ())
+    onlyCopyEnd qText _ =
+      throwIrrecoverableErrorWithStatement qText $ Text.pack "copyEndInternal is being asked to build a row decoder, which makes no sense. This is either a bug in hpgsql or very bad misuse of the library"
 
 -- | A simpler version of `atomicallySendControlMsgs`.
 atomicallySendControlMsgs_ :: HPgConnection -> ([SomeMessage], STM ()) -> IO ()
