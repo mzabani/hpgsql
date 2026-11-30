@@ -506,7 +506,7 @@ receiveNextMsgWithMaskedContinuation conn parser f =
     Left (msgIdentChar, mPgError) -> throw IrrecoverableHpgsqlError {hpgsqlDetails = "Could not parse postgres message with ident char " <> Text.pack (show msgIdentChar) <> ". This is an internal error in Hpgsql. Please report it.", innerException = toException <$> mPgError, relatedStatement = Nothing}
 
 data ReceiveWhat a b where
-  ReceiveDataRows :: ByteString -> Parser.Parser a -> ReceiveWhat [a] ([a], Int)
+  ReceiveDataRows :: ByteString -> Parser.Parser a -> ReceiveWhat [a] (Maybe (NonEmpty a))
   ReceiveArbitraryMsg :: PgMsgParser a -> (Either (Char, Maybe PostgresError) a -> STM b) -> ReceiveWhat a b
 
 -- | Masks asynchronous exceptions in between the moment the message is extracted from
@@ -585,16 +585,16 @@ receiveNextMsgGeneric conn@HPgConnection {socket, recvBuffer} receiveWhat = do
           -- Parse as many DataRows as we can to do as much work as we can per buffer "churn"
           let strictNowBuf = PBA.toStrict nowBuf
            in case Parser.parseOnly (Parser.parseAtLeastOne rowDec) strictNowBuf of
-                Parser.ParseOk (rows, nRowsParsed) unconsumedBufferBegin -> do
+                Parser.ParseOk rows unconsumedBufferBegin -> do
                   let unconsumedBuffer = PBA.drop unconsumedBufferBegin.idx strictNowBuf
-                  debugPrint $ "Received " ++ show nRowsParsed ++ " rows"
-                  pure (PBA.fromStrict unconsumedBuffer, Just (NE.toList rows, nRowsParsed))
+                  debugPrint $ "Received " ++ show (NE.length rows) ++ " rows"
+                  pure (PBA.fromStrict unconsumedBuffer, Just (Just rows))
                 Parser.ParseFail err ->
                   -- This could still be the user-supplied parser is wrong, and yet there are still
                   -- rows to be decoded. In that case, we throw.
                   case Parser.parseOnly Parser.takeDataRow strictNowBuf of
                     Parser.ParseOk () _ -> throwIrrecoverableErrorWithStatement queryText (Text.pack err)
-                    Parser.ParseFail _ -> handleUnexpectedMsg $ const $ pure ([], 0) -- No error when we stop receiving DataRows, only emptiness
+                    Parser.ParseFail _ -> handleUnexpectedMsg $ const $ pure Nothing -- No error when we stop receiving DataRows, only emptiness
         ReceiveArbitraryMsg parser f ->
           case parsePgMessage msgIdentChar fullMsg parser of
             Just msg -> fmap (bufferWithoutMsg,) $ Just <$> STM.atomically (f (Right msg))
@@ -875,7 +875,7 @@ consumeResults ::
   QueryId ->
   -- | Builds a row decoder in IO so it can throw exceptions when receiving an unexpected message
   (Either3 NoData RowDescription CopyInResponse -> IO (Parser.Parser a)) ->
-  IO (Stream (Of [a]) IO (Either ErrorResponse CommandComplete))
+  IO (Stream (Of (NonEmpty a)) IO (Either ErrorResponse CommandComplete))
 consumeResults conn qryId rowDec = do
   -- debugPrint "++++ Inside consumeResults"
   -- We assume it's possible to receive a DataRow here even in the first call because `consumeResults`
@@ -925,10 +925,10 @@ consumeResults conn qryId rowDec = do
                   qryState <- STM.atomically $ getQueryStateIfSafeToReceiveMsg qryId thisThreadId conn.internalConnectionState
                   when (queryComplete qryState || queryInError qryState) $ throwIrrecoverableError "Cannot receive rows of a query that has already failed or completed"
 
-                  (rows, nRows) <- receiveNextMsgGeneric conn (ReceiveDataRows qText finalDecoder)
-                  if nRows > 0
-                    then pure $ Right (rows :> ())
-                    else do
+                  mRows <- receiveNextMsgGeneric conn (ReceiveDataRows qText finalDecoder)
+                  case mRows of
+                    Just rows -> pure $ Right (rows :> ())
+                    Nothing -> do
                       stateAfterNextMsg <- snd <$> receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId
                       case stateAfterNextMsg of
                         ErrorResponseReceived _ err -> do
@@ -945,7 +945,7 @@ consumeResults conn qryId rowDec = do
             Nothing -> allOtherRows
             Just dr ->
               case Parser.parseOnly (finalDecoder <* Parser.endOfInput) dr.fullDataRow of
-                Parser.ParseOk decodedRow _ -> [decodedRow] `S.cons` allOtherRows
+                Parser.ParseOk decodedRow _ -> NE.singleton decodedRow `S.cons` allOtherRows
                 Parser.ParseFail err -> S.effect $ throwIrrecoverableErrorWithStatement qText (Text.pack err)
       pure finalStream
   where

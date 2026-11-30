@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -ddump-simpl -dsuppress-coercions -dsuppress-module-prefixes -dsuppress-type-applications -ddump-to-file #-}
+
 -- |
 -- An attoparsec-like parser for 'PinnedByteArray'.
 module Hpgsql.SimpleParser
@@ -28,7 +30,6 @@ module Hpgsql.SimpleParser
 where
 
 import Control.Applicative (Alternative (..))
-import Data.Bifunctor (first)
 import Data.Int (Int16, Int32, Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
@@ -40,8 +41,14 @@ import Prelude hiding (take)
 
 data ParseResult a
   = ParseFail !String
-  | ParseOk !a !ByteStringIdx
+  | ParseOk !a ByteStringIdx
   deriving stock (Show)
+
+instance Functor ParseResult where
+  {-# INLINE fmap #-}
+  fmap f pr = case pr of
+    ParseOk v idx -> ParseOk (f v) idx
+    ParseFail err -> ParseFail err
 
 -- | A parser that consumes a strict 'PinnedByteArray'.
 newtype Parser a = Parser
@@ -277,19 +284,19 @@ takeWholeDataRow fieldsParser = Parser $ \idx bs ->
         Nothing -> Left "Insufficient bytes for a DataRow"
 {-# INLINE takeWholeDataRow #-}
 
-parseMany :: Parser a -> Parser ([a], Int)
-parseMany p = fmap (first reverse) $ Parser $ \idx' bs' -> go idx' bs' ([], 0)
+parseMany :: Parser a -> Parser [a]
+parseMany p = Parser $ \idx' bs -> go idx' bs
   where
-    go !idx !bs res@(!parsedSoFar, !nParsedSoFar) = case parseOnlyOffset p idx bs of
-      ParseOk row unconsumedIdx -> go unconsumedIdx bs (row : parsedSoFar, nParsedSoFar + 1)
-      ParseFail _ -> ParseOk res idx
+    go !idx !bs = case parseOnlyOffset p idx bs of
+      ParseOk row unconsumedIdx -> let s = go unconsumedIdx bs in (row :) <$> s
+      ParseFail _ -> ParseOk [] idx
 {-# INLINE parseMany #-}
 
-parseAtLeastOne :: Parser a -> Parser (NonEmpty a, Int)
+parseAtLeastOne :: Parser a -> Parser (NonEmpty a)
 parseAtLeastOne p = do
   firstEl <- p
-  (others, !count) <- parseMany p
-  pure (firstEl :| others, count + 1)
+  others <- parseMany p
+  pure (firstEl :| others)
 {-# INLINE parseAtLeastOne #-}
 
 -- | Succeeds only when the input has been fully consumed.
