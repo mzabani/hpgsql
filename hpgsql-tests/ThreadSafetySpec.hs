@@ -97,10 +97,7 @@ spec = do
           ("Can send query after BINARY COPY thread killed - useTimeout " ++ show useTimeout)
           (sendQueryAfterBinaryCopyKilled useTimeout)
 
-      -- The test below passes reliably on Linux but times out
-      -- reliably on MacOS. I need to get a MacOS VM that works
-      -- to replicate it.
-      xit
+      it
         "Exercise COPY interruption safety"
         exerciseCopyInterruptionSafety
 

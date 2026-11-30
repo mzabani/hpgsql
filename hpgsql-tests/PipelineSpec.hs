@@ -46,7 +46,7 @@ spec = do
       multiStatementQueryIsImplicitPipeline
     it "Run varied pipelines" runVariedPipelines
     it "Run varied pipelines with error statement" runVariedPipelinesWithError
-    xit "Massive pipeline" massivePipeline -- This fails on Darwin for some reason
+    it "Massive pipeline" massivePipeline
 
 data SomeRowReturningStatementTest = forall a. SomeRowReturningStatementTest (RowReturningStatementTest a)
 
