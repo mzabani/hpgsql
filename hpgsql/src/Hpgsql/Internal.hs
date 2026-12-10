@@ -1278,9 +1278,21 @@ pipelineS = pipelineSWith rowDecoder
 -- you should never consume it more than once, for it _will_ give you wrong results if you do that.
 -- This is normal behaviour for IO Streams, but it's worth emphasizing.
 pipelineSWith :: RowDecoder a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
-pipelineSWith rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
+pipelineSWith rowDec qry = pipelineSWithFI (Just rowDec.numExpectedColumns) (const rowDec) qry
+
+-- | Fetches any number of rows by streaming them directly from the socket, with a custom row decoder.
+-- Once you assign the returned Stream to a binding, you must consume that binding linearly, i.e.
+-- you should never consume it more than once, for it _will_ give you wrong results if you do that.
+-- This is normal behaviour for IO Streams, but it's worth emphasizing.
+pipelineSWithFI ::
+  -- | Optionally, the number of expected columns.
+  Maybe Int ->
+  ([FieldInfo] -> RowDecoder a) ->
+  Query ->
+  Pipeline (IO (Stream (Of a) IO ()))
+pipelineSWithFI mNumExpectedCols rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
   Pipeline
-    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, Just rowDec.numExpectedColumns)])
+    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, mNumExpectedCols)])
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1420,7 +1432,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
         onMsgsSentTxn
         $ \qryIds -> pure $ run conn (NE.toList qryIds)
 
-data WhichRowDecoder a = ApplicativeRowDecoder !(RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
+data WhichRowDecoder a = ApplicativeRowDecoder !([FieldInfo] -> RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
 
 consumeStreamingResults :: forall a. WhichRowDecoder a -> HPgConnection -> QueryId -> Stream (Of a) IO ()
 consumeStreamingResults rp conn qryId = S.effect $ do
@@ -1443,7 +1455,8 @@ consumeStreamingResults rp conn qryId = S.effect $ do
               mkColInfo (colName, oid) = FieldInfo oid (Just colName) encodingContext
               colInfos = map mkColInfo coltypes
           case rp of
-            ApplicativeRowDecoder (RowDecoder rparser rtypecheck expectedNumCols) -> do
+            ApplicativeRowDecoder rdec -> do
+              let (RowDecoder rparser rtypecheck expectedNumCols) = rdec colInfos
               let typecheckedColInfos = rtypecheck colInfos
               unless (numResultColumns == expectedNumCols) $ throwIrrecoverableErrorWithStatement qText $ "Query result contains " <> Text.pack (show numResultColumns) <> " columns but row parser expected " <> Text.pack (show expectedNumCols)
               unless (all snd typecheckedColInfos) $ throwIrrecoverableErrorWithStatement qText "Query result column types do not match expected column types"

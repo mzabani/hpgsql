@@ -493,6 +493,7 @@ newtype Mutex = Mutex (TVar (Maybe (WeakThreadId, Int)))
 mkMutex :: IO Mutex
 mkMutex = Mutex <$> STM.newTVarIO Nothing
 
+-- TODO: The Maybe Ints are numbers of expected columns. Do we need them?
 data Pipeline a = Pipeline [(SingleQuery, Maybe Int)] (HPgConnection -> [QueryId] -> a)
   deriving stock (Functor)
 
