@@ -125,11 +125,11 @@ executingMixedRowsAndCountReturningStatements conn = withRollback conn $ do
 queryMWithismatchInNumberOfColumns :: HPgConnection -> IO ()
 queryMWithismatchInNumberOfColumns conn = do
   queryWith (rowDecoder @(Bool, Bool)) conn "select 1, 2, 3"
-    `shouldThrow` pgErrorMustContain "select 1, 2, 3" [(ErrorCode, "08P01"), (ErrorHumanReadableMsg, "bind message has 2 result formats but query has 3 columns")]
+    `shouldThrow` irrecoverableErrorWithMsgAndStmt "select 1, 2, 3" "Query result contains 3 columns but row parser expected 2"
   queryMWith (toMonadicRowDecoder $ rowDecoder @(Bool, Bool)) conn "select 1, 2, 3"
     `shouldThrow` irrecoverableErrorWithMsgAndStmt "select 1, 2, 3" "Query result column types do not match expected column types"
   queryWith (rowDecoder @(Int, Int, Int, String)) conn "select 1, 2, 3"
-    `shouldThrow` pgErrorMustContain "select 1, 2, 3" [(ErrorCode, "08P01"), (ErrorHumanReadableMsg, "bind message has 4 result formats but query has 3 columns")]
+    `shouldThrow` irrecoverableErrorWithMsgAndStmt "select 1, 2, 3" "Query result contains 3 columns but row parser expected 4"
   queryMWith (toMonadicRowDecoder $ rowDecoder @(Int, Int, Int, String)) conn "select 1, 2, 3"
     `shouldThrow` irrecoverableErrorWithMsgAndStmt "select 1, 2, 3" "More columns expected by the row parser than found in query results. Expected 4 but got 3"
 

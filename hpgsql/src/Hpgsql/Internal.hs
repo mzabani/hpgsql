@@ -1278,21 +1278,19 @@ pipelineS = pipelineSWith rowDecoder
 -- you should never consume it more than once, for it _will_ give you wrong results if you do that.
 -- This is normal behaviour for IO Streams, but it's worth emphasizing.
 pipelineSWith :: RowDecoder a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
-pipelineSWith rowDec qry = pipelineSWithFI (Just rowDec.numExpectedColumns) (const rowDec) qry
+pipelineSWith rowDec = pipelineSWithFI (const rowDec)
 
 -- | Fetches any number of rows by streaming them directly from the socket, with a custom row decoder.
 -- Once you assign the returned Stream to a binding, you must consume that binding linearly, i.e.
 -- you should never consume it more than once, for it _will_ give you wrong results if you do that.
 -- This is normal behaviour for IO Streams, but it's worth emphasizing.
 pipelineSWithFI ::
-  -- | Optionally, the number of expected columns.
-  Maybe Int ->
   ([FieldInfo] -> RowDecoder a) ->
   Query ->
   Pipeline (IO (Stream (Of a) IO ()))
-pipelineSWithFI mNumExpectedCols rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
+pipelineSWithFI rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
   Pipeline
-    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, mNumExpectedCols)])
+    (firstQueriesToSend ++ [lastQueryToSend])
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1308,7 +1306,7 @@ pipelineSWithFI mNumExpectedCols rowDec (lastAndInitNE . breakQueryIntoStatement
 pipelineSMWith :: RowDecoderMonadic a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
 pipelineSMWith rowparser (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
   Pipeline
-    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, Nothing)])
+    (firstQueriesToSend ++ [lastQueryToSend])
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1371,7 +1369,7 @@ pipelineExec_ = fmap void . pipelineExecInternal . breakQueryIntoStatements
 pipelineExecInternal :: NonEmpty SingleQuery -> Pipeline (IO Int64)
 pipelineExecInternal qs =
   Pipeline
-    (map (,Nothing) (NE.toList qs))
+    (NE.toList qs)
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1398,9 +1396,9 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
     Just queries -> do
       sendPipeline
         conn
-        (fmap (\(SingleQuery {queryString, preparedStmtHash}, _) -> (queryString, ExtendedQuery, preparedStmtHash)) queries)
+        (fmap (\SingleQuery {queryString, preparedStmtHash} -> (queryString, ExtendedQuery, preparedStmtHash)) queries)
         ( \st encCtx ->
-            let toMessages alreadyParsed (SingleQuery qryString qryParams preparedStmtHash, mExpectedResultColFmts) =
+            let toMessages alreadyParsed (SingleQuery qryString qryParams preparedStmtHash) =
                   let paramOidsAndValues = map ($ encCtx) qryParams
                    in ( if not alreadyParsed
                           then
@@ -1410,7 +1408,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                         ++ [ SomeMessage $
                                Bind
                                  { paramsValuesInOrder = map snd paramOidsAndValues,
-                                   resultColumnFmts = fromMaybe 1 mExpectedResultColFmts,
+                                   resultColumnFmts = 1,
                                    preparedStmtHash
                                  },
                              SomeMessage Describe,
@@ -1421,7 +1419,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                     snd $
                       List.mapAccumL
                         ( \pnames qry ->
-                            case (fst qry).preparedStmtHash of
+                            case qry.preparedStmtHash of
                               Nothing -> (pnames, toMessages False qry)
                               Just psh -> (Set.insert psh pnames, toMessages (psh `Set.member` pnames) qry)
                         )
