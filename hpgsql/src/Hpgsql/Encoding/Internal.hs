@@ -1106,13 +1106,13 @@ instance FromPgField Double where
 -- > myEnumFieldDecoderWithTypeInfoCheck :: FieldDecoder MyEnum
 -- > myEnumFieldDecoderWithTypeInfoCheck =
 -- >   let convert = \case
--- >         "val1" -> Val1
--- >         "val2" -> Val2
--- >         "val3" -> Val3
--- >         _ -> error "Invalid value for MyEnum"
+-- >         "val1" -> Right Val1
+-- >         "val2" -> Right Val2
+-- >         "val3" -> Right Val3
+-- >         _ -> Left "Invalid value for MyEnum"
 -- >    in typeFieldDecoder
 -- >         (typeMustBeNamed "my_enum")
--- >         $ convert <$> rawBytesFieldDecoder
+-- >         $ rawBytesFieldDecoder convert
 --
 -- This will work unless you use non-default flags in your connection options.
 typeFieldDecoder :: (FieldInfo -> Bool) -> FieldDecoder a -> FieldDecoder a
@@ -2022,14 +2022,16 @@ instance (KnownSymbol ctorName) => EnumEncoder (M1 C ('MetaCons ctorName ctorFix
 untypedFieldEncoder :: (EncodingContext -> a -> BinaryField) -> FieldEncoder a
 untypedFieldEncoder enc = FieldEncoder {toTypeOid = \_ -> Nothing, toPgField = enc}
 
--- | A decoder that accepts any PG type and returns the object's
+-- | A decoder that accepts any PG type and consumes the object's
 -- postgres' binary representation as a ByteString.
-rawBytesFieldDecoder :: FieldDecoder ByteString
-rawBytesFieldDecoder =
+rawBytesFieldDecoder :: (ByteString -> Either String a) -> FieldDecoder a
+rawBytesFieldDecoder decode =
   FieldDecoder
     { fieldValueDecoder = \_oid -> \case
-        Nothing -> Left "Cannot decode SQL null as the `rawBytesFieldDecoder`."
-        Just bs -> Right bs,
+        Nothing -> Left "Cannot decode SQL null with `rawBytesFieldDecoder`. Use `nullableField` if you want to accept NULLs."
+        Just bs -> case decode bs of
+          Right v -> Right v
+          Left err -> Left err,
       allowedPgTypes = const True
     }
 

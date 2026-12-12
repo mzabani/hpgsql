@@ -1197,22 +1197,22 @@ data MyEnum = Val1 | Val2 | Val3
 instance FromPgField MyEnum where
   fieldDecoder =
     let convert = \case
-          "val1" -> Val1
-          "val2" -> Val2
-          "val3" -> Val3
-          x -> error $ "Invalid value for MyEnum:" ++ show x
-     in convert <$> rawBytesFieldDecoder
+          "val1" -> Right Val1
+          "val2" -> Right Val2
+          "val3" -> Right Val3
+          x -> Left $ "Invalid value for MyEnum:" ++ show x
+     in rawBytesFieldDecoder convert
 
 myEnumFieldDecoderWithTypeInfoCheck :: FieldDecoder MyEnum
 myEnumFieldDecoderWithTypeInfoCheck =
   let convert = \case
-        "val1" -> Val1
-        "val2" -> Val2
-        "val3" -> Val3
+        "val1" -> Right Val1
+        "val2" -> Right Val2
+        "val3" -> Right Val3
         x -> error $ "Invalid value for MyEnum: " ++ show x
    in typeFieldDecoder
         (typeMustBeNamed "myenum")
-        $ convert <$> rawBytesFieldDecoder
+        $ rawBytesFieldDecoder convert
 
 instance ToPgField MyEnum where
   fieldEncoder =
