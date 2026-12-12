@@ -1,7 +1,9 @@
 ## v0.5.0
 
-- Breaking change in `rawBytesFieldDecoder` to allow failure without using `error` in custom decoders. It should be really easy to adapt to this change, and I expect this to be a rarely used method.
+- Breaking change in `rawBytesFieldDecoder` to allow failure without using `error` in PG enum decoders. It should be really easy to adapt to this change, and I expect this to be a rarely used method.
+- New methods to decode an unknown-at-compile-time number of fields for queries.
 - Support newer versions of `crypton`. Thank you @mikatammi
+- Support PG 19 explicitly by testing it in our CI pipeline. PG 14 testing is now dropped.
 - Tightening up of internals, mostly making fewer states representable.
 
 ## v0.4.0
