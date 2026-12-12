@@ -1400,6 +1400,10 @@ fieldInfosRowDecoder conn = do
   [res1] <- res1IO
   [res2] <- res2IO
   res1 `shouldBe` res2
+
+  -- Now we expect decoding failure messages for an unsupported type
+  queryWithFI buildRowDec conn "SELECT 1.34::real" `shouldThrow` irrecoverableErrorWithMsg "Not one of the accepted types"
+  queryWithFI buildRowDec2 conn "SELECT 1.34::real" `shouldThrow` irrecoverableErrorWithMsg "Query result column types do not match expected column types"
   where
     buildRowDec :: [FieldInfo] -> RowDecoder [ValueOfManyTypes]
     buildRowDec = traverse buildFieldDec
