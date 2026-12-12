@@ -41,6 +41,7 @@ module Hpgsql.Encoding
     RowDecoder (..), -- TODO: We should consider not exporting everything to give us freedom
     singleField,
     nullableField,
+    failField,
     genericFromPgRow,
 
     -- * Encoding
@@ -74,7 +75,6 @@ module Hpgsql.Encoding
     typeMustBeNamed,
 
     -- * Others
-    failSingleFieldRowDecoder,
     rawBytesFieldDecoder,
     untypedFieldEncoder,
     toPgVectorField,

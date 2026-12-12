@@ -51,7 +51,7 @@ import Hpgsql
 import Hpgsql.Builder
 import qualified Hpgsql.Builder as Builder
 import Hpgsql.Connection (ConnectOpts (..), connect, connectOpts, defaultConnectOpts, refreshTypeInfoCache, withConnectionOpts)
-import Hpgsql.Encoding (EncodingContext (..), FieldDecoder (..), FieldEncoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, RowEncoder (..), ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, failSingleFieldRowDecoder, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
+import Hpgsql.Encoding (EncodingContext (..), FieldDecoder (..), FieldEncoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, RowEncoder (..), ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, failField, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Hpgsql.Pipeline (pipeline, pipeline1, pipeline1With, pipelineSWithFI, pipelineWith, pipelineWithFI, runPipeline)
 import Hpgsql.Query (escapeIdentifier, mkQuery, sql, vALUES)
@@ -1417,4 +1417,4 @@ fieldInfosRowDecoder conn = do
       | fi.fieldTypeOid == int4Oid = ValueInt <$> fieldRowDecoder
       | fi.fieldTypeOid == dateOid = ValueDay <$> fieldRowDecoder
       | fi.fieldTypeOid == textOid = ValueText <$> fieldRowDecoder
-      | otherwise = failSingleFieldRowDecoder "Not one of the accepted types"
+      | otherwise = singleField $ failField "Not one of the accepted types"

@@ -11,6 +11,7 @@ module Hpgsql.Encoding.Internal
     RowDecoder (..),
     singleField,
     nullableField,
+    failField,
     genericFromPgRow,
 
     -- * Encoding
@@ -44,7 +45,6 @@ module Hpgsql.Encoding.Internal
     toPgVectorField,
     arrayField,
     arrayFieldRowDec,
-    failSingleFieldRowDecoder,
   )
 where
 
@@ -137,16 +137,6 @@ instance Applicative RowDecoder where
 
 instance (TypeError (TypeLits.Text "RowDecoder does not have a Monad instance in Hpgsql because Hpgsql type-checks the result types of queries before having access to even the first data row. Use the Applicative class to write your instances or use the 'FI'-suffixed functions to build row decoders with more flexibility.")) => Monad RowDecoder where
   (>>=) = error "inaccessible bind in Monad RowDecoder instance"
-
--- | Spiritual equivalent of `MonadFail`'s `fail` method. Use this
--- in a context where a single field is being decoded (what?).
-failSingleFieldRowDecoder :: String -> RowDecoder a
-failSingleFieldRowDecoder err =
-  RowDecoder
-    { fullRowDecoder = const $ fail err,
-      rowColumnsTypeCheck = map (,True),
-      numExpectedColumns = 1
-    }
 
 -- Note [singleField fieldDecoder rewrite rules]
 -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1800,6 +1790,14 @@ instance (FromPgField a) => FromPgField (Maybe a) where
       -- Some forcing to avoid thunks keeping references to our
       -- PinnedByteArray buffers
       jv@(Just !_) -> pure $ Just jv
+
+-- | Builds a `FieldDecoder` that always fails to parse with a specific error message.
+failField :: String -> FieldDecoder a
+failField err =
+  FieldDecoder
+    { fieldValueDecoder = \_oid _bs -> Left err,
+      allowedPgTypes = const True
+    }
 
 allowOnlyArrayTypes :: FieldInfo -> Bool
 allowOnlyArrayTypes fieldInfo =
