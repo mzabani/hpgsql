@@ -92,9 +92,11 @@ module Hpgsql
   ( -- * Query
     query,
     queryWith,
+    queryWithFI,
     queryMWith,
     queryS,
     querySWith,
+    querySWithFI,
     querySMWith,
     query1,
     query1With,

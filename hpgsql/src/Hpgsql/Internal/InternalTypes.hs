@@ -493,7 +493,7 @@ newtype Mutex = Mutex (TVar (Maybe (WeakThreadId, Int)))
 mkMutex :: IO Mutex
 mkMutex = Mutex <$> STM.newTVarIO Nothing
 
-data Pipeline a = Pipeline [(SingleQuery, Maybe Int)] (HPgConnection -> [QueryId] -> a)
+data Pipeline a = Pipeline [SingleQuery] (HPgConnection -> [QueryId] -> a)
   deriving stock (Functor)
 
 instance Applicative Pipeline where

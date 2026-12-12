@@ -1,5 +1,6 @@
 module EncodingDecodingSpec where
 
+import Control.Applicative ((<|>))
 import Control.Monad (join, void, when)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Aeson as Aeson
@@ -50,12 +51,12 @@ import Hpgsql
 import Hpgsql.Builder
 import qualified Hpgsql.Builder as Builder
 import Hpgsql.Connection (ConnectOpts (..), connect, connectOpts, defaultConnectOpts, refreshTypeInfoCache, withConnectionOpts)
-import Hpgsql.Encoding (EncodingContext (..), FieldDecoder (..), FieldEncoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, RowEncoder (..), ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
+import Hpgsql.Encoding (EncodingContext (..), FieldDecoder (..), FieldEncoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, RowEncoder (..), ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, failField, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
-import Hpgsql.Pipeline (pipeline, pipeline1, pipeline1With, pipelineWith, runPipeline)
+import Hpgsql.Pipeline (pipeline, pipeline1, pipeline1With, pipelineSWithFI, pipelineWith, pipelineWithFI, runPipeline)
 import Hpgsql.Query (escapeIdentifier, mkQuery, sql, vALUES)
 import Hpgsql.Time (Unbounded (..))
-import Hpgsql.TypeInfo (Oid (..))
+import Hpgsql.TypeInfo (Oid (..), boolOid, dateOid, int4Oid, textOid)
 import Hpgsql.Types (Only (..), PGArray (..), PgJson)
 import Numeric (showHex)
 import Test.Hspec
@@ -171,6 +172,9 @@ spec = parallel $ do
       it
         "Domain types decode into larger Haskell types"
         domainTypesDecodeIntoLargerHaskellTypes
+      it
+        "FieldInfo-based row decoders and our *FI methods"
+        fieldInfosRowDecoder
   aroundConn $ describe "Custom types" $ do
     it "Composite type" queryCompositeType
     it
@@ -1193,22 +1197,22 @@ data MyEnum = Val1 | Val2 | Val3
 instance FromPgField MyEnum where
   fieldDecoder =
     let convert = \case
-          "val1" -> Val1
-          "val2" -> Val2
-          "val3" -> Val3
-          x -> error $ "Invalid value for MyEnum:" ++ show x
-     in convert <$> rawBytesFieldDecoder
+          "val1" -> Right Val1
+          "val2" -> Right Val2
+          "val3" -> Right Val3
+          x -> Left $ "Invalid value for MyEnum:" ++ show x
+     in rawBytesFieldDecoder convert
 
 myEnumFieldDecoderWithTypeInfoCheck :: FieldDecoder MyEnum
 myEnumFieldDecoderWithTypeInfoCheck =
   let convert = \case
-        "val1" -> Val1
-        "val2" -> Val2
-        "val3" -> Val3
+        "val1" -> Right Val1
+        "val2" -> Right Val2
+        "val3" -> Right Val3
         x -> error $ "Invalid value for MyEnum: " ++ show x
    in typeFieldDecoder
         (typeMustBeNamed "myenum")
-        $ convert <$> rawBytesFieldDecoder
+        $ rawBytesFieldDecoder convert
 
 instance ToPgField MyEnum where
   fieldEncoder =
@@ -1370,3 +1374,47 @@ data Person = Person {name :: Text, born :: Day, heightMeters :: Double}
 {-# NOINLINE notRewrittenFieldDecoder #-}
 notRewrittenFieldDecoder :: (FromPgField a) => FieldDecoder a
 notRewrittenFieldDecoder = fieldDecoder
+
+data ValueOfManyTypes = ValueBool Bool | ValueInt Int | ValueDay Day | ValueText Text
+  deriving stock (Eq, Show)
+
+instance FromPgField ValueOfManyTypes where
+  fieldDecoder = (ValueBool <$> fieldDecoder) <> (ValueInt <$> fieldDecoder) <> (ValueDay <$> fieldDecoder) <> (ValueText <$> fieldDecoder)
+
+-- | Tests the *FI variants of our methods. They're useful for apps that allow users to
+-- supply queries directly, since in those cases you don't know the types or how many
+-- fields the query will fetch.
+fieldInfosRowDecoder :: HPgConnection -> IO ()
+fieldInfosRowDecoder conn = do
+  let qry = "SELECT 1, true, '2020-01-01'::date, 'abc'::text"
+  (res1IO, res2IO) <-
+    runPipeline conn $
+      (,)
+        -- One of the decoders uses `FieldInfo` directly, the other uses the FromPgField
+        -- decoder, which uses "alternatives" (semigroup concat, actually).
+        -- They're pretty much the same thing, but exercise slightly different code paths,
+        -- particularly the Semigroup instances (which rely on parsing failure) for one,
+        -- so sort of useful to have.
+        <$> pipelineWithFI buildRowDec qry
+        <*> pipelineWithFI buildRowDec2 qry
+  [res1] <- res1IO
+  [res2] <- res2IO
+  res1 `shouldBe` res2
+
+  -- Now we expect decoding failure messages for an unsupported type
+  queryWithFI buildRowDec conn "SELECT 1.34::real" `shouldThrow` irrecoverableErrorWithMsg "Not one of the accepted types"
+  queryWithFI buildRowDec2 conn "SELECT 1.34::real" `shouldThrow` irrecoverableErrorWithMsg "Query result column types do not match expected column types"
+  where
+    buildRowDec :: [FieldInfo] -> RowDecoder [ValueOfManyTypes]
+    buildRowDec = traverse buildFieldDec
+
+    buildRowDec2 :: [FieldInfo] -> RowDecoder [ValueOfManyTypes]
+    buildRowDec2 = traverse (const $ singleField fieldDecoder)
+
+    buildFieldDec :: FieldInfo -> RowDecoder ValueOfManyTypes
+    buildFieldDec fi
+      | fi.fieldTypeOid == boolOid = ValueBool <$> fieldRowDecoder
+      | fi.fieldTypeOid == int4Oid = ValueInt <$> fieldRowDecoder
+      | fi.fieldTypeOid == dateOid = ValueDay <$> fieldRowDecoder
+      | fi.fieldTypeOid == textOid = ValueText <$> fieldRowDecoder
+      | otherwise = singleField $ failField "Not one of the accepted types"

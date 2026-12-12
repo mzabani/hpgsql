@@ -1,3 +1,9 @@
+## v0.5.0
+
+- Breaking change in `rawBytesFieldDecoder` to allow failure without using `error` in custom decoders. It should be really easy to adapt to this change, and I expect this to be a rarely used method.
+- Support newer versions of `crypton`. Thank you @mikatammi
+- Tightening up of internals, mostly making fewer states representable.
+
 ## v0.4.0
 
 This is a performance improvement and bugfixing release, with very few features added. Users are highly encouraged to upgrade.

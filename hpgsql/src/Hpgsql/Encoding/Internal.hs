@@ -11,6 +11,7 @@ module Hpgsql.Encoding.Internal
     RowDecoder (..),
     singleField,
     nullableField,
+    failField,
     genericFromPgRow,
 
     -- * Encoding
@@ -134,7 +135,7 @@ instance Applicative RowDecoder where
   {-# INLINE (<*>) #-} -- This is crucial for performance. It makes our CPS Parser truly compile to CPS row decoders.
   RowDecoder p1 tc1 nc1 <*> RowDecoder p2 tc2 nc2 = RowDecoder (\colTypes -> let (cols1, cols2) = List.splitAt nc1 colTypes in p1 cols1 <*> p2 cols2) (\colTypes -> let (cols1, cols2) = List.splitAt nc1 colTypes in tc1 cols1 ++ tc2 cols2) (nc1 + nc2)
 
-instance (TypeError (TypeLits.Text "RowDecoder does not have a Monad instance in Hpgsql because Hpgsql type-checks the result types of queries before having access to even the first data row. Use the Applicative class to write your instances or use the Monadic decoding variants.")) => Monad RowDecoder where
+instance (TypeError (TypeLits.Text "RowDecoder does not have a Monad instance in Hpgsql because Hpgsql type-checks the result types of queries before having access to even the first data row. Use the Applicative class to write your instances or use the 'FI'-suffixed functions to build row decoders with more flexibility.")) => Monad RowDecoder where
   (>>=) = error "inaccessible bind in Monad RowDecoder instance"
 
 -- Note [singleField fieldDecoder rewrite rules]
@@ -1095,13 +1096,13 @@ instance FromPgField Double where
 -- > myEnumFieldDecoderWithTypeInfoCheck :: FieldDecoder MyEnum
 -- > myEnumFieldDecoderWithTypeInfoCheck =
 -- >   let convert = \case
--- >         "val1" -> Val1
--- >         "val2" -> Val2
--- >         "val3" -> Val3
--- >         _ -> error "Invalid value for MyEnum"
+-- >         "val1" -> Right Val1
+-- >         "val2" -> Right Val2
+-- >         "val3" -> Right Val3
+-- >         _ -> Left "Invalid value for MyEnum"
 -- >    in typeFieldDecoder
 -- >         (typeMustBeNamed "my_enum")
--- >         $ convert <$> rawBytesFieldDecoder
+-- >         $ rawBytesFieldDecoder convert
 --
 -- This will work unless you use non-default flags in your connection options.
 typeFieldDecoder :: (FieldInfo -> Bool) -> FieldDecoder a -> FieldDecoder a
@@ -1790,6 +1791,14 @@ instance (FromPgField a) => FromPgField (Maybe a) where
       -- PinnedByteArray buffers
       jv@(Just !_) -> pure $ Just jv
 
+-- | Builds a `FieldDecoder` that always fails to parse with a specific error message.
+failField :: String -> FieldDecoder a
+failField err =
+  FieldDecoder
+    { fieldValueDecoder = \_oid _bs -> Left err,
+      allowedPgTypes = const True
+    }
+
 allowOnlyArrayTypes :: FieldInfo -> Bool
 allowOnlyArrayTypes fieldInfo =
   -- TODO: We could check the elemTypeOid too, but maybe later
@@ -2011,14 +2020,16 @@ instance (KnownSymbol ctorName) => EnumEncoder (M1 C ('MetaCons ctorName ctorFix
 untypedFieldEncoder :: (EncodingContext -> a -> BinaryField) -> FieldEncoder a
 untypedFieldEncoder enc = FieldEncoder {toTypeOid = \_ -> Nothing, toPgField = enc}
 
--- | A decoder that accepts any PG type and returns the object's
+-- | A decoder that accepts any PG type and consumes the object's
 -- postgres' binary representation as a ByteString.
-rawBytesFieldDecoder :: FieldDecoder ByteString
-rawBytesFieldDecoder =
+rawBytesFieldDecoder :: (ByteString -> Either String a) -> FieldDecoder a
+rawBytesFieldDecoder decode =
   FieldDecoder
     { fieldValueDecoder = \_oid -> \case
-        Nothing -> Left "Cannot decode SQL null as the `rawBytesFieldDecoder`."
-        Just bs -> Right bs,
+        Nothing -> Left "Cannot decode SQL null with `rawBytesFieldDecoder`. Use `nullableField` if you want to accept NULLs."
+        Just bs -> case decode bs of
+          Right v -> Right v
+          Left err -> Left err,
       allowedPgTypes = const True
     }
 

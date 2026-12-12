@@ -13,8 +13,9 @@ import qualified Hpgsql.SimpleParser as Parser
 
 -- | Unlike @Hpgsql.Encoding.RowDecoder@, this has a @Monad@ instance.
 -- You should prefer to use @Hpgsql.Encoding.RowDecoder@ (through @FromPgRow@ instances)
--- instead of this, and use this only if your row decoder is complex enough that
--- decoded fields can change the behaviour of other decoded fields.
+-- instead of this, and the 'FI'-suffixed methods should give you all the flexibility you might need.
+-- If you find a use case where even the 'FI'-suffixed methods are not enough, then we kindly request
+-- you report an issue.
 -- The regular @RowDecoder@ pays the price of type-checking only once per query and can
 -- even type-check queries that return no results, while this pays the price of type-checking
 -- for every field of every row, and won't type-check zero-rows results.

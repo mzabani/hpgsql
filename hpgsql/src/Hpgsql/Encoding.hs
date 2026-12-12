@@ -15,7 +15,42 @@
 --
 -- Note that Hpgsql's `RowDecoder` does not have a `Monad` instance because that allows it to
 -- type check query results and field counts only once per query instead of paying that price
--- for every field of every row. If you need to write a row decoder that is monadic, check "Hpgsql.Encoding.RowDecoderMonadic".
+-- for every field of every row.
+--
+-- We also provide 'FI'-suffixed methods that can give you more flexibility. Keep reading for more information.
+--
+-- = Decoding fields
+--
+-- Fields are decoded through the `FieldDecoder` type and its sibling class `FromPgField`, plus some
+-- useful methods. The sections in this documentation page mention enums and composite types, among others.
+--
+-- So here we will see a slightly more involved example of field decoding: a single Haskell type that can decode
+-- multiple postgres types, as such:
+--
+-- > data ValueOfManyTypes = ValueBool Bool | ValueInt Int | ValueText Text
+-- >
+-- > instance FromPgField ValueOfManyTypes where
+-- >   fieldDecoder = (ValueBool <$> fieldDecoder) <> (ValueInt <$> fieldDecoder) <> (ValueText <$> fieldDecoder)
+--
+-- = Decoding an unknown number of fields
+--
+-- If you run queries whose result types and even number of result fields are unknown at compile time, hpgsql
+-- provied 'FI'-suffixed functions such as `queryWithFI` and `pipelineWithFI` that allow you to build a
+-- row decoder from the list of fields. Using the type defined in the section above, we can for example:
+--
+-- > buildRowDecoder :: [FieldInfo] -> RowDecoder [ValueOfManyTypes]
+-- > buildRowDecoder = traverse (const $ singleField fieldDecoder)
+-- >
+-- > queryWithFI buildRowDecoder conn "SELECT 1, true, '2020-01-01'::date, 'abc'::text"
+--
+-- Of course, you can peek inside each `FieldInfo` too if you prefer or have to. Here's an example:
+--
+-- > buildRowDecoderFI :: FieldInfo -> RowDecoder ValueOfManyTypes
+-- > buildRowDecoderFI fi
+-- >   | fi.fieldTypeOid == boolOid = ValueBool <$> fieldRowDecoder
+-- >   | fi.fieldTypeOid == int4Oid = ValueInt <$> fieldRowDecoder
+-- >   | fi.fieldTypeOid == textOid = ValueText <$> fieldRowDecoder
+-- >   | otherwise = singleField $ failField "Not one of the accepted types"
 --
 -- = Manually derived row decoders
 --
@@ -41,6 +76,7 @@ module Hpgsql.Encoding
     RowDecoder (..), -- TODO: We should consider not exporting everything to give us freedom
     singleField,
     nullableField,
+    failField,
     genericFromPgRow,
 
     -- * Encoding

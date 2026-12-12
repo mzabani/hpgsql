@@ -12,9 +12,11 @@ module Hpgsql.Internal
     -- * Query
     query,
     queryWith,
+    queryWithFI,
     queryMWith,
     queryS,
     querySWith,
+    querySWithFI,
     querySMWith,
     query1,
     query1With,
@@ -28,9 +30,11 @@ module Hpgsql.Internal
     runPipeline,
     pipelineS,
     pipelineSWith,
+    pipelineSWithFI,
     pipelineSMWith,
     pipeline,
     pipelineWith,
+    pipelineWithFI,
     pipelineExec,
     pipelineExec_,
     pipeline1,
@@ -1006,7 +1010,12 @@ queryS = querySWith rowDecoder
 -- consumed completely (up to the last row or a postgres error) before you are able
 -- to run other queries.
 querySWith :: RowDecoder a -> HPgConnection -> Query -> IO (Stream (Of a) IO ())
-querySWith rparser conn qry = join $ runPipeline conn $ pipelineSWith rparser qry
+querySWith rparser = querySWithFI (const rparser)
+
+-- | Just like `querySWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+querySWithFI :: ([FieldInfo] -> RowDecoder a) -> HPgConnection -> Query -> IO (Stream (Of a) IO ())
+querySWithFI rparser conn qry = join $ runPipeline conn $ pipelineSWithFI rparser qry
 
 -- | Runs a query and streams results directly from the connection's socket, i.e. without using cursors.
 --
@@ -1278,9 +1287,18 @@ pipelineS = pipelineSWith rowDecoder
 -- you should never consume it more than once, for it _will_ give you wrong results if you do that.
 -- This is normal behaviour for IO Streams, but it's worth emphasizing.
 pipelineSWith :: RowDecoder a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
-pipelineSWith rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
+pipelineSWith rowDec = pipelineSWithFI (const rowDec)
+
+-- | Just like `pipelineSWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+pipelineSWithFI ::
+  -- | A function that takes the fields returned by the query and builds the row decoder.
+  ([FieldInfo] -> RowDecoder a) ->
+  Query ->
+  Pipeline (IO (Stream (Of a) IO ()))
+pipelineSWithFI rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
   Pipeline
-    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, Just rowDec.numExpectedColumns)])
+    (firstQueriesToSend ++ [lastQueryToSend])
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1296,7 +1314,7 @@ pipelineSWith rowDec (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesT
 pipelineSMWith :: RowDecoderMonadic a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
 pipelineSMWith rowparser (lastAndInitNE . breakQueryIntoStatements -> (firstQueriesToSend, lastQueryToSend)) =
   Pipeline
-    (map (,Nothing) firstQueriesToSend ++ [(lastQueryToSend, Nothing)])
+    (firstQueriesToSend ++ [lastQueryToSend])
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1310,7 +1328,12 @@ pipeline = pipelineWith rowDecoder
 
 -- | Fetches any number of rows from a query with a custom row decoder.
 pipelineWith :: RowDecoder a -> Query -> Pipeline (IO [a])
-pipelineWith rowparser q = (S.toList_ =<<) <$> pipelineSWith rowparser q
+pipelineWith rowparser = pipelineWithFI (const rowparser)
+
+-- | Just like `pipelineWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+pipelineWithFI :: ([FieldInfo] -> RowDecoder a) -> Query -> Pipeline (IO [a])
+pipelineWithFI rowparser q = (S.toList_ =<<) <$> pipelineSWithFI rowparser q
 
 -- | Prefer to use 'pipeline' and 'pipelineWith', because 'RowDecoder' can typecheck PostgreSQL results
 -- even when no rows are returned by queries, and 'RowDecoderMonadic' cannot.
@@ -1359,7 +1382,7 @@ pipelineExec_ = fmap void . pipelineExecInternal . breakQueryIntoStatements
 pipelineExecInternal :: NonEmpty SingleQuery -> Pipeline (IO Int64)
 pipelineExecInternal qs =
   Pipeline
-    (map (,Nothing) (NE.toList qs))
+    (NE.toList qs)
     ( \conn qryIds -> do
         case lastAndInit qryIds of
           (firstQueries, mLastQry) -> do
@@ -1386,9 +1409,9 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
     Just queries -> do
       sendPipeline
         conn
-        (fmap (\(SingleQuery {queryString, preparedStmtHash}, _) -> (queryString, ExtendedQuery, preparedStmtHash)) queries)
+        (fmap (\SingleQuery {queryString, preparedStmtHash} -> (queryString, ExtendedQuery, preparedStmtHash)) queries)
         ( \st encCtx ->
-            let toMessages alreadyParsed (SingleQuery qryString qryParams preparedStmtHash, mExpectedResultColFmts) =
+            let toMessages alreadyParsed (SingleQuery qryString qryParams preparedStmtHash) =
                   let paramOidsAndValues = map ($ encCtx) qryParams
                    in ( if not alreadyParsed
                           then
@@ -1398,7 +1421,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                         ++ [ SomeMessage $
                                Bind
                                  { paramsValuesInOrder = map snd paramOidsAndValues,
-                                   resultColumnFmts = fromMaybe 1 mExpectedResultColFmts,
+                                   resultColumnFmts = 1,
                                    preparedStmtHash
                                  },
                              SomeMessage Describe,
@@ -1409,7 +1432,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                     snd $
                       List.mapAccumL
                         ( \pnames qry ->
-                            case (fst qry).preparedStmtHash of
+                            case qry.preparedStmtHash of
                               Nothing -> (pnames, toMessages False qry)
                               Just psh -> (Set.insert psh pnames, toMessages (psh `Set.member` pnames) qry)
                         )
@@ -1420,7 +1443,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
         onMsgsSentTxn
         $ \qryIds -> pure $ run conn (NE.toList qryIds)
 
-data WhichRowDecoder a = ApplicativeRowDecoder !(RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
+data WhichRowDecoder a = ApplicativeRowDecoder !([FieldInfo] -> RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
 
 consumeStreamingResults :: forall a. WhichRowDecoder a -> HPgConnection -> QueryId -> Stream (Of a) IO ()
 consumeStreamingResults rp conn qryId = S.effect $ do
@@ -1443,7 +1466,8 @@ consumeStreamingResults rp conn qryId = S.effect $ do
               mkColInfo (colName, oid) = FieldInfo oid (Just colName) encodingContext
               colInfos = map mkColInfo coltypes
           case rp of
-            ApplicativeRowDecoder (RowDecoder rparser rtypecheck expectedNumCols) -> do
+            ApplicativeRowDecoder rdec -> do
+              let (RowDecoder rparser rtypecheck expectedNumCols) = rdec colInfos
               let typecheckedColInfos = rtypecheck colInfos
               unless (numResultColumns == expectedNumCols) $ throwIrrecoverableErrorWithStatement qText $ "Query result contains " <> Text.pack (show numResultColumns) <> " columns but row parser expected " <> Text.pack (show expectedNumCols)
               unless (all snd typecheckedColInfos) $ throwIrrecoverableErrorWithStatement qText "Query result column types do not match expected column types"
@@ -1466,7 +1490,12 @@ query = queryWith (rowDecoder @a)
 --
 -- > queryWith rowDecoder conn "SELECT * FROM table"
 queryWith :: RowDecoder a -> HPgConnection -> Query -> IO [a]
-queryWith rparser conn qry = join $ runPipeline conn $ pipelineWith rparser qry
+queryWith rparser = queryWithFI (const rparser)
+
+-- | Just like `queryWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+queryWithFI :: ([FieldInfo] -> RowDecoder a) -> HPgConnection -> Query -> IO [a]
+queryWithFI rparser conn qry = join $ runPipeline conn $ pipelineWithFI rparser qry
 
 -- | Prefer to use 'query' and 'queryWith', because 'RowDecoder' can typecheck PostgreSQL results
 -- even when no rows are returned by queries, and 'RowDecoderMonadic' cannot.
