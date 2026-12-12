@@ -32,9 +32,11 @@ module Hpgsql.Pipeline
     runPipeline,
     pipelineS,
     pipelineSWith,
+    pipelineSWithFI,
     pipelineSMWith,
     pipeline,
     pipelineWith,
+    pipelineWithFI,
     pipelineExec,
     pipelineExec_,
     pipeline1,
@@ -44,4 +46,4 @@ module Hpgsql.Pipeline
   )
 where
 
-import Hpgsql.Internal (Pipeline, pipeline, pipeline1, pipeline1With, pipelineExec, pipelineExec_, pipelineMay, pipelineMayWith, pipelineS, pipelineSMWith, pipelineSWith, pipelineWith, runPipeline)
+import Hpgsql.Internal (Pipeline, pipeline, pipeline1, pipeline1With, pipelineExec, pipelineExec_, pipelineMay, pipelineMayWith, pipelineS, pipelineSMWith, pipelineSWith, pipelineSWithFI, pipelineWith, pipelineWithFI, runPipeline)

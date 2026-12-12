@@ -12,9 +12,11 @@ module Hpgsql.Internal
     -- * Query
     query,
     queryWith,
+    queryWithFI,
     queryMWith,
     queryS,
     querySWith,
+    querySWithFI,
     querySMWith,
     query1,
     query1With,
@@ -28,9 +30,11 @@ module Hpgsql.Internal
     runPipeline,
     pipelineS,
     pipelineSWith,
+    pipelineSWithFI,
     pipelineSMWith,
     pipeline,
     pipelineWith,
+    pipelineWithFI,
     pipelineExec,
     pipelineExec_,
     pipeline1,
@@ -1006,7 +1010,12 @@ queryS = querySWith rowDecoder
 -- consumed completely (up to the last row or a postgres error) before you are able
 -- to run other queries.
 querySWith :: RowDecoder a -> HPgConnection -> Query -> IO (Stream (Of a) IO ())
-querySWith rparser conn qry = join $ runPipeline conn $ pipelineSWith rparser qry
+querySWith rparser = querySWithFI (const rparser)
+
+-- | Just like `querySWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+querySWithFI :: ([FieldInfo] -> RowDecoder a) -> HPgConnection -> Query -> IO (Stream (Of a) IO ())
+querySWithFI rparser conn qry = join $ runPipeline conn $ pipelineSWithFI rparser qry
 
 -- | Runs a query and streams results directly from the connection's socket, i.e. without using cursors.
 --
@@ -1280,11 +1289,10 @@ pipelineS = pipelineSWith rowDecoder
 pipelineSWith :: RowDecoder a -> Query -> Pipeline (IO (Stream (Of a) IO ()))
 pipelineSWith rowDec = pipelineSWithFI (const rowDec)
 
--- | Fetches any number of rows by streaming them directly from the socket, with a custom row decoder.
--- Once you assign the returned Stream to a binding, you must consume that binding linearly, i.e.
--- you should never consume it more than once, for it _will_ give you wrong results if you do that.
--- This is normal behaviour for IO Streams, but it's worth emphasizing.
+-- | Just like `pipelineSWith`, but allows you to build a row decoder from the result's
+-- field definitions.
 pipelineSWithFI ::
+  -- | A function that takes the fields returned by the query and builds the row decoder.
   ([FieldInfo] -> RowDecoder a) ->
   Query ->
   Pipeline (IO (Stream (Of a) IO ()))
@@ -1320,7 +1328,12 @@ pipeline = pipelineWith rowDecoder
 
 -- | Fetches any number of rows from a query with a custom row decoder.
 pipelineWith :: RowDecoder a -> Query -> Pipeline (IO [a])
-pipelineWith rowparser q = (S.toList_ =<<) <$> pipelineSWith rowparser q
+pipelineWith rowparser = pipelineWithFI (const rowparser)
+
+-- | Just like `pipelineWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+pipelineWithFI :: ([FieldInfo] -> RowDecoder a) -> Query -> Pipeline (IO [a])
+pipelineWithFI rowparser q = (S.toList_ =<<) <$> pipelineSWithFI rowparser q
 
 -- | Prefer to use 'pipeline' and 'pipelineWith', because 'RowDecoder' can typecheck PostgreSQL results
 -- even when no rows are returned by queries, and 'RowDecoderMonadic' cannot.
@@ -1477,7 +1490,12 @@ query = queryWith (rowDecoder @a)
 --
 -- > queryWith rowDecoder conn "SELECT * FROM table"
 queryWith :: RowDecoder a -> HPgConnection -> Query -> IO [a]
-queryWith rparser conn qry = join $ runPipeline conn $ pipelineWith rparser qry
+queryWith rparser = queryWithFI (const rparser)
+
+-- | Just like `queryWith`, but allows you to build a row decoder from the result's
+-- field definitions.
+queryWithFI :: ([FieldInfo] -> RowDecoder a) -> HPgConnection -> Query -> IO [a]
+queryWithFI rparser conn qry = join $ runPipeline conn $ pipelineWithFI rparser qry
 
 -- | Prefer to use 'query' and 'queryWith', because 'RowDecoder' can typecheck PostgreSQL results
 -- even when no rows are returned by queries, and 'RowDecoderMonadic' cannot.

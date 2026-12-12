@@ -74,6 +74,7 @@ module Hpgsql.Encoding
     typeMustBeNamed,
 
     -- * Others
+    failSingleFieldRowDecoder,
     rawBytesFieldDecoder,
     untypedFieldEncoder,
     toPgVectorField,
