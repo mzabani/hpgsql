@@ -17,7 +17,8 @@ let
                 then final.haskell.lib.compose.disableCabalFlag "threaded"
                 else drv: drv;
           in {
-            hpgsql = final.haskell.lib.dontCheck hsSuper.hpgsql;
+            # The pinned nixpkgs defaults to crypton 1.0.6, which still uses memory
+            hpgsql = final.haskell.lib.dontCheck (hsSuper.hpgsql.override { crypton = hsSelf.crypton_1_1_2; });
             hpgsql-tests = maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-tests);
             hpgsql-benchmarks = maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-benchmarks);
             hpgsql-simple-compat = final.haskell.lib.dontCheck hsSuper.hpgsql-simple-compat;
