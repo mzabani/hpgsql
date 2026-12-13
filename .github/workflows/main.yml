@@ -34,6 +34,13 @@ jobs:
           substituters = https://cache.nixos.org https://mzabani.cachix.org
           trusted-public-keys = mzabani.cachix.org-1:wnkKakfl+rbT7zTtV1P1tAtjBTuh6GQVX7LfSd9sMbA= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
 
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+      with:
+        name: mzabani
+        skipPush: false
+        authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        signingKey: ${{ secrets.CACHIX_SIGNING_KEY }}
+
     - name: Build hpgsql
       run: nix-build --no-out-link -A hpgsql
 
@@ -81,6 +88,13 @@ jobs:
         extra_nix_config: |
           substituters = https://cache.nixos.org https://mzabani.cachix.org
           trusted-public-keys = mzabani.cachix.org-1:wnkKakfl+rbT7zTtV1P1tAtjBTuh6GQVX7LfSd9sMbA= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+
+    - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+      with:
+        name: mzabani
+        skipPush: false
+        authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        signingKey: ${{ secrets.CACHIX_SIGNING_KEY }}
 
     - name: Install basic software
       run: nix-env -iA coreutils -f ./nix/nixpkgs.nix # for the timeout CLI
