@@ -224,9 +224,9 @@ raiseNoticeThenRunQuery conn = do
     `shouldReturn` [Only False, Only False]
 
 changeParameterStatus :: HPgConnection -> IO ()
-changeParameterStatus conn = do
-  getParameterStatus conn "standard_conforming_strings" `shouldReturn` Just "on"
-  execute_ conn "SET standard_conforming_strings to off"
-  getParameterStatus conn "standard_conforming_strings" `shouldReturn` Just "off"
-  execute_ conn "SET standard_conforming_strings to on"
-  getParameterStatus conn "standard_conforming_strings" `shouldReturn` Just "on"
+changeParameterStatus conn = withRollback conn $ do
+  getParameterStatus conn "application_name" `shouldReturn` Just ""
+  execute_ conn "SET application_name to hello"
+  getParameterStatus conn "application_name" `shouldReturn` Just "hello"
+  execute_ conn "SET application_name to pg_catalog"
+  getParameterStatus conn "application_name" `shouldReturn` Just "pg_catalog"

@@ -19,23 +19,24 @@ rec {
   hpgsql-benchmarks = haskellPackages.hpgsql-benchmarks;
   inherit haskellPackages;
 
+  hpgsqlSimpleCompatTestsPg19 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_19; };
   hpgsqlSimpleCompatTestsPg18 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_18; };
   hpgsqlSimpleCompatTestsPg17 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_17; };
   hpgsqlSimpleCompatTestsPg16 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_16; };
   hpgsqlSimpleCompatTestsPg15 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_15; };
-  hpgsqlSimpleCompatTestsPg14 = { hspecArgs ? ""}: import ./nix/run-hpgsql-simple-compat-db-tests.nix { inherit pkgs hpgsql-simple-compat-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_14; };
+
+  testsPg19 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_19; };
   testsPg18 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_18; };
   testsPg17 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_17; };
   testsPg16 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_16; };
   testsPg15 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_15; };
-  testsPg14 = { hspecArgs ? ""}: import ./nix/run-db-tests.nix { inherit pkgs hpgsql-tests hspecArgs PGHOST; postgres = addPgExtensions pkgs.postgresql_14; };
 
   # Shells with specific-versioned postgres servers to run tests locally
+  shellPg19 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_19; };
   shellPg18 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_18; };
   shellPg17 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_17; };
   shellPg16 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_16; };
   shellPg15 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_15; };
-  shellPg14 = import ./nix/test-shell-pg.nix { inherit pkgs PGHOST; postgres = addPgExtensions pkgs.postgresql_14; };
   shellBenchmarks = import ./nix/test-shell-pg.nix { inherit pkgs; PGHOST="127.0.0.1"; postgres = addPgExtensions pkgs.postgresql_18; other-pkgs = [ pkgs.cargo pkgs.rustc pkgs.dotnetCorePackages.sdk_8_0 pkgs.nushell ]; };
 }
   

@@ -415,6 +415,8 @@ refreshTypeInfoCache conn =
 resetTypeInfoCache :: HPgConnection -> IO ()
 resetTypeInfoCache conn = modifyMVar_ conn.encodingContext $ \_ -> pure $ EncodingContext builtinPgTypesMap
 
+-- | See https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-ASYNC for a list
+-- of parameters that this is capable of querying.
 getParameterStatus :: HPgConnection -> Text -> IO (Maybe Text)
 getParameterStatus HPgConnection {parameterStatusMap} paramName = Map.lookup paramName <$> readMVar parameterStatusMap
 
