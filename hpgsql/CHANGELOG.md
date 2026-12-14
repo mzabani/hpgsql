@@ -1,8 +1,12 @@
 ## v0.5.0
 
-- Breaking change in `rawBytesFieldDecoder` to allow failure without using `error` in PG enum decoders. It should be really easy to adapt to this change, and I expect this to be an uncommonly used method.
+### Breaking changes warning
+
+- hpgsql now supports newer versions of the `crypton` package. For that, there is a new `ram` cabal flag that defaults to True (`ram` is a successor of the `memory` package). Users of _stack_ might need to set `ram: false` depending on the age of their package set. Thank you @mikatammi for the contribution.
+- `rawBytesFieldDecoder` has been changed to allow failure without using `error` in PG enum decoders. It should be really easy to adapt to this change, and I expect this to be an uncommonly used method.
+
+### Other changes
 - New methods to decode an unknown-at-compile-time number of fields for queries.
-- Support newer versions of `crypton`. Thank you @mikatammi
 - Support PG 19 explicitly by testing it in our CI pipeline. PG 14 testing is now dropped.
 - Tightening up of internals, mostly making fewer states representable.
 
