@@ -1,14 +1,18 @@
 module PreparedStatementsSpec where
 
 import Control.Monad (forM_)
+import Data.Int (Int32)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (isJust)
-import DbUtils (aroundConn, withRollback)
-import Hpgsql (HPgConnection, query)
-import Hpgsql.Encoding (rowDecoder)
+import Data.Text (Text)
+import DbUtils (aroundConn, pgErrorMustContain, withRollback)
+import GHC.Float (castFloatToWord32)
+import Hpgsql (ErrorDetail (..), HPgConnection, query, query1)
+import Hpgsql.Connection (ResetConnectionOpts (..), resetConnectionState)
+import Hpgsql.Encoding (ToPgField, rowDecoder)
 import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..))
 import Hpgsql.Pipeline (pipeline, runPipeline)
-import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, nonPreparedStatement, preparedStatement, sql, sqlPrep, vALUES)
+import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, mkQuery, nonPreparedStatement, preparedStatement, sql, sqlPrep, vALUES)
 import Hpgsql.Types (Only (..))
 import Test.Hspec
 
@@ -46,7 +50,6 @@ spec = do
       assertIsPreparedPropagation q
 
   aroundConn $ describe "Running prepared queries" $ do
-    -- TODO: Run tests more than once in the same connection
     it "Prepared query without arguments running twice in the same pipeline for the first time" $ \conn -> forM_ [1, 2 :: Int] $ const $ do
       (l1, l2) <- runPipeline conn $ (,) <$> pipeline [sqlPrep|SELECT 42|] <*> pipeline [sqlPrep|SELECT 42|]
       l1 `shouldReturn` [Only (42 :: Int)]
@@ -61,6 +64,69 @@ spec = do
         query conn [sqlPrep|SELECT #{y} + #{x}|] `shouldReturn` [Only (42 :: Int)]
       query conn [sqlPrep|SELECT #{4 :: Int} + #{y}|] `shouldReturn` [Only (36 :: Int)]
       query conn [sql|SELECT #{4 :: Int} + #{y}|] `shouldReturn` [Only (36 :: Int)]
+
+      -- Same query text, different param type ("SELECT #{...}" renders as literally
+      -- "SELECT $1" no matter what type is interpolated, via the polymorphic
+      -- `genericSelect` helper below), to make sure hpgsql correctly accounts for
+      -- different parameter types instead of reusing a prepared statement that was
+      -- actually Parsed for a different type:
+      query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
+      query1 conn (genericSelect ("hello" :: Text)) `shouldReturn` Only ("hello" :: Text)
+
+      -- A different same query text (via `genericSelect2`, kept textually distinct from
+      -- `genericSelect` above so the two scenarios don't collide with each other), this
+      -- time with two *same-byte-width* types (Int32 and Float are both 4 bytes): if
+      -- types aren't properly accounted for, there isn't even a size mismatch to raise
+      -- an error on, so the second call's Float bytes get silently reinterpreted as an
+      -- Int32 (the IEEE-754 bit pattern of 1.5):
+      query1 conn (genericSelect2 (5 :: Int32)) `shouldReturn` Only (5 :: Int32)
+      query1 conn (genericSelect2 (1.5 :: Float))
+        -- `shouldReturn` Only (fromIntegral (castFloatToWord32 1.5) :: Int32)
+        `shouldReturn` Only (1.5 :: Float)
+
+      -- Same query text can even collide with itself inside a single multi-statement
+      -- query: breakQueryIntoStatements renumbers placeholders back to $1 for every
+      -- sub-statement, and every non-final sub-statement's text includes its trailing
+      -- semicolon, so substatements 1 and 2 below are both literally "SELECT $1;"
+      -- regardless of the Haskell-level type interpolated into each:
+      let intVal = 1 :: Int
+          textVal = "hello" :: Text
+      query conn [sqlPrep|SELECT #{intVal};SELECT #{textVal};SELECT 1|]
+        `shouldReturn` [Only (1 :: Int)]
+      -- `shouldThrow` pgErrorMustContain "SELECT $1;" [(ErrorCode, "08P01")]
+
+      -- Same query shape with explicit dollar-numbered placeholders written out of
+      -- textual order ("$2" appears before "$1"): the parameter *number* must still
+      -- determine which supplied value binds to which placeholder, not the order the
+      -- placeholders are written in the SQL text:
+      let p = (10 :: Int, 20 :: Int)
+      query conn (preparedStatement (mkQuery "SELECT $1,$2" p)) `shouldReturn` [(10, 20) :: (Int, Int)]
+      query conn (preparedStatement (mkQuery "SELECT $2,$1" p)) `shouldReturn` [(20, 10) :: (Int, Int)]
+
+    it "resetConnectionState's deallocatePreparedStmts=True clears internal prepared statements cache" $ \conn -> do
+      query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
+      resetConnectionState
+        conn
+        ( Just
+            ResetConnectionOpts
+              { closeAllCursors = True,
+                resetAll = True,
+                resetRole = True,
+                deallocatePreparedStmts = True,
+                unlistenAll = True,
+                releaseAdvisoryLocks = True,
+                discardTempTables = True,
+                discardSequences = True,
+                checkTransactionState = True
+              }
+        )
+      query1 conn (genericSelect (2 :: Int)) `shouldReturn` Only (2 :: Int)
+
+genericSelect :: (ToPgField a) => a -> Query
+genericSelect x = [sqlPrep|SELECT #{x}|]
+
+genericSelect2 :: (ToPgField a) => a -> Query
+genericSelect2 x = [sqlPrep|SELECT #{x} AS v|]
 
 assertIsPreparedPropagation :: Query -> IO ()
 assertIsPreparedPropagation q = do

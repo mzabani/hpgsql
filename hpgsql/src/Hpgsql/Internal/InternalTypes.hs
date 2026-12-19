@@ -73,6 +73,7 @@ import Data.Word (Word16)
 import qualified Control.Concurrent.STM as STM
 import Data.Hashable (hash)
 import Data.IORef (IORef)
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import Hpgsql.Base (lastTwoAndInit, maximumOnOrDef, minimumOnOrDef)
 import Hpgsql.Builder (BinaryField)
@@ -143,10 +144,15 @@ instance Monoid Query where
 
 -- | A single statement, not multiple, with dollar-numbered query arguments
 -- starting from $1.
-data SingleQuery = SingleQuery {queryString :: !ByteString, queryParams :: ![EncodingContext -> (Maybe Oid, BinaryField)], preparedStmtHash :: !(Maybe String)}
+data SingleQuery = SingleQuery {queryString :: !ByteString, queryParams :: ![EncodingContext -> (Maybe Oid, BinaryField)], preparedStmtHash :: Maybe (EncodingContext -> String)}
 
 mkSingleQuery :: ByteString -> [EncodingContext -> (Maybe Oid, BinaryField)] -> Bool -> SingleQuery
-mkSingleQuery queryString queryParams isPrepared = SingleQuery {queryString, queryParams, preparedStmtHash = if isPrepared then Just (show $ hash queryString) else Nothing}
+mkSingleQuery queryString queryParams isPrepared = SingleQuery {queryString, queryParams, preparedStmtHash = if isPrepared then Just (\encCtx -> show $ prepStmtHash encCtx) else Nothing}
+  where
+    -- A prepared statement's hash includes the query text and argument types in order.
+    -- Unclear what happens with unspecified type arguments.. I wonder if that's a problem
+    -- in practice, as partially complete TypeInfo caches might produce `Nothing` for OIDs.
+    prepStmtHash encCtx = let paramOids :: [Maybe Oid] = map (fst . ($ encCtx)) queryParams in hash (queryString, paramOids)
 
 instance Show SingleQuery where
   -- Careful not exposing query arguments
@@ -273,12 +279,15 @@ data ConnectOpts = ConnectOpts
     -- alternates with resending cancellation requests, so if this is too low it is possible
     -- that draining never finishes, leading to a form of livelock.
     cancellationRequestResendIntervalMs :: !Int,
-    -- | Immediately after connecting, run a query to fetch all types
-    -- from the `pg_type` table. This makes them available in FromPgField
-    -- instances.
+    -- | Immediately after connecting, run a query to fetch all custom types
+    -- from the `pg_type` table and populate the internal TypeInfo cache.
+    -- This makes all custom PG types available to field decoders and
+    -- field encoders.
     -- The default is True. You should only set it to False if you really
-    -- know what you're doing, because class instances of custom types
-    -- can stop working.
+    -- know what you're doing, because:
+    -- - Class instances of custom types can stop working.
+    -- - Prepared statements with custom types might throw errors or even lead
+    --   to undefined behaviour in some cases.
     fillTypeInfoCache :: !Bool,
     -- | The minimum amount of bytes to ask for when receiving from the socket.
     -- Note that Hpgsql's internal buffer may grow beyond this to accommodate
@@ -436,14 +445,16 @@ data QueryState = QueryState
   { queryIdentifier :: !QueryId,
     queryText :: !ByteString,
     queryProtocol :: !QueryProtocol,
-    queryPrepStmtName :: !(Maybe String),
+    queryPrepStmtName :: Maybe (EncodingContext -> String),
     queryOwner :: !WeakThreadId,
     -- | Storing every single "control" (i.e. not `DataRow`) message received for each query
     -- means we can continue to drain its results from another thread at anytime, which is
     -- necessary to continue using the connection in the presence of asynchronous exceptions.
     responseMsgsState :: ResponseMsgsReceived
   }
-  deriving stock (Show)
+
+instance Show QueryState where
+  show qs = show (qs.queryIdentifier, qs.queryText, qs.queryProtocol, if isJust qs.queryPrepStmtName then "Prepared" :: String else "Not prepared", qs.queryOwner, qs.responseMsgsState)
 
 data InternalConnectionState = InternalConnectionState
   { totalQueriesSent :: !Integer,
