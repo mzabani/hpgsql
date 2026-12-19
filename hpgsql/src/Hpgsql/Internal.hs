@@ -141,7 +141,7 @@ import Hpgsql.Base
 import qualified Hpgsql.Builder as Builder
 import Hpgsql.Encoding.Internal (FieldInfo (..), FromPgRow (..), RowDecoder (..), RowEncoder (..), ToPgRow (..))
 import Hpgsql.Encoding.RowDecoderMonadic (ConversionState (..), RowDecoderMonadic (..))
-import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PostgresError (..), Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
+import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PostgresError (..), PreparedStatementName, Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
 import Hpgsql.Internal.PinnedByteArray (LazyPinnedByteArray, takePgMessageIdentAndLen)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Hpgsql.Locking (getMyWeakThreadId, withMutex)
@@ -754,53 +754,50 @@ receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId = do
     (getQueryStateIfSafeToReceiveMsg qryId thisThreadId)
     (const $ pure ())
     $ \qryState -> do
-      encCtx <- readMVar conn.encodingContext
       case responseMsgsState qryState of
-        NoMsgsReceived -> receiveParseOrBindCompleteAtomically encCtx
-        ParseCompleteReceived _ -> receiveBindCompleteAtomically encCtx
-        BindCompleteReceived _ -> receiveNoDataOrRowDescriptionOrCopyInResponseAtomically encCtx
-        RowDescriptionOrNoDataOrCopyInResponseReceived _ -> receiveDataRowOrCommandCompleteAtomically encCtx
-        ErrorResponseReceived _ _ -> receiveReadyForQueryAtomically encCtx
-        state@(CommandCompleteReceived _ _) -> ifM (isLastInPipeline conn qryId) (receiveReadyForQueryAtomically encCtx) (pure (Nothing, state)) -- Nothing more to receive after CommandComplete unless it's the last query in the pipeline
+        NoMsgsReceived -> receiveParseOrBindCompleteAtomically
+        ParseCompleteReceived _ -> receiveBindCompleteAtomically
+        BindCompleteReceived _ -> receiveNoDataOrRowDescriptionOrCopyInResponseAtomically
+        RowDescriptionOrNoDataOrCopyInResponseReceived _ -> receiveDataRowOrCommandCompleteAtomically
+        ErrorResponseReceived _ _ -> receiveReadyForQueryAtomically
+        state@(CommandCompleteReceived _ _) -> ifM (isLastInPipeline conn qryId) receiveReadyForQueryAtomically (pure (Nothing, state)) -- Nothing more to receive after CommandComplete unless it's the last query in the pipeline
         state@(ReadyForQueryReceived _ _) -> pure (Nothing, state) -- Definitely nothing to receive if we're here
   where
     -- \| We don't send a `Parse` msg for already-prepared statements, and so for those
     -- we don't even get a `ParseComplete`.
     -- We do have an assertion in `updateQueryStateIfFirstOrThrow` to ensure we aren't
     -- dismissive of messages arriving in unexpected order.
-    receiveParseOrBindCompleteAtomically encCtx = receiveNextMsgWithMaskedContinuation conn (Right3 <$> msgParser @ParseComplete <|> Left3 <$> msgParser @ErrorResponse <|> Middle3 <$> msgParser @BindComplete) $ \msgE -> do
-      updateQueryStateIfFirstOrThrow encCtx $ case msgE of
+    receiveParseOrBindCompleteAtomically = receiveNextMsgWithMaskedContinuation conn (Right3 <$> msgParser @ParseComplete <|> Left3 <$> msgParser @ErrorResponse <|> Middle3 <$> msgParser @BindComplete) $ \msgE -> do
+      updateQueryStateIfFirstOrThrow $ case msgE of
         Right3 msg -> RespParseComplete msg
         Middle3 msg -> RespBindComplete msg
         Left3 err -> RespErrorResponse err
-    receiveBindCompleteAtomically encCtx = receiveNextMsgWithMaskedContinuation conn (Right <$> msgParser @BindComplete <|> Left <$> msgParser @ErrorResponse) $ \msgE -> do
-      updateQueryStateIfFirstOrThrow encCtx $ case msgE of
+    receiveBindCompleteAtomically = receiveNextMsgWithMaskedContinuation conn (Right <$> msgParser @BindComplete <|> Left <$> msgParser @ErrorResponse) $ \msgE -> do
+      updateQueryStateIfFirstOrThrow $ case msgE of
         Right msg -> RespBindComplete msg
         Left err -> RespErrorResponse err
-    receiveNoDataOrRowDescriptionOrCopyInResponseAtomically encCtx = receiveNextMsgWithMaskedContinuation conn (Right <$> (Right3 <$> msgParser @RowDescription <|> Left3 <$> msgParser @NoData <|> Middle3 <$> msgParser @CopyInResponse) <|> Left <$> msgParser @ErrorResponse) $ \msgE -> do
-      updateQueryStateIfFirstOrThrow encCtx $ case msgE of
+    receiveNoDataOrRowDescriptionOrCopyInResponseAtomically = receiveNextMsgWithMaskedContinuation conn (Right <$> (Right3 <$> msgParser @RowDescription <|> Left3 <$> msgParser @NoData <|> Middle3 <$> msgParser @CopyInResponse) <|> Left <$> msgParser @ErrorResponse) $ \msgE -> do
+      updateQueryStateIfFirstOrThrow $ case msgE of
         Right (Left3 msg) -> RespNoData msg
         Right (Middle3 msg) -> RespCopyInResponse msg
         Right (Right3 msg) -> RespRowDescription msg
         Left err -> RespErrorResponse err
-    receiveDataRowOrCommandCompleteAtomically encCtx = receiveNextMsgWithMaskedContinuation conn (Right3 <$> msgParser @DataRow <|> Middle3 <$> msgParser @CommandComplete <|> Left3 <$> msgParser @ErrorResponse) $ \msgE -> do
-      updateQueryStateIfFirstOrThrow encCtx $ case msgE of
+    receiveDataRowOrCommandCompleteAtomically = receiveNextMsgWithMaskedContinuation conn (Right3 <$> msgParser @DataRow <|> Middle3 <$> msgParser @CommandComplete <|> Left3 <$> msgParser @ErrorResponse) $ \msgE -> do
+      updateQueryStateIfFirstOrThrow $ case msgE of
         Right3 msg -> RespDataRow msg
         Middle3 msg -> RespCommandComplete msg
         Left3 msg -> RespErrorResponse msg
-    receiveReadyForQueryAtomically encCtx = receiveNextMsgWithMaskedContinuation conn (msgParser @ReadyForQuery) $ \rq -> updateQueryStateIfFirstOrThrow encCtx $ RespReadyForQuery rq
+    receiveReadyForQueryAtomically = receiveNextMsgWithMaskedContinuation conn (msgParser @ReadyForQuery) $ \rq -> updateQueryStateIfFirstOrThrow $ RespReadyForQuery rq
 
-    updateQueryStateIfFirstOrThrow :: EncodingContext -> ResponseMsg -> STM (Maybe ResponseMsg, ResponseMsgsReceived)
-    updateQueryStateIfFirstOrThrow encCtx respMsg = updateConnStateTxn conn $ \sttv -> do
+    updateQueryStateIfFirstOrThrow :: ResponseMsg -> STM (Maybe ResponseMsg, ResponseMsgsReceived)
+    updateQueryStateIfFirstOrThrow respMsg = updateConnStateTxn conn $ \sttv -> do
       -- IMPORTANT: No `STM.retry` here as this is called unmasked and must terminate promptly!
       st <- STM.readTVar sttv
       firstPendingQry <- getQueryStateIfSafeToReceiveMsg qryId thisThreadId sttv
       (newState, newPrepStmtNames) <- case (respMsg, firstPendingQry.responseMsgsState) of
         (RespParseComplete msg, NoMsgsReceived) ->
           -- Add the parsed statement name to internal state if there is one
-          let newPrepStmtCache :: Set String = case firstPendingQry.queryPrepStmtName of
-                Nothing -> st.preparedStatementNames
-                Just prepNameFn -> Set.insert (prepNameFn encCtx) st.preparedStatementNames
+          let newPrepStmtCache :: Set PreparedStatementName = maybe st.preparedStatementNames (`Set.insert` st.preparedStatementNames) firstPendingQry.queryPrepStmtNameof
            in pure (ParseCompleteReceived msg, newPrepStmtCache)
         (RespBindComplete msg, ParseCompleteReceived _) -> pure (BindCompleteReceived msg, st.preparedStatementNames)
         (RespBindComplete msg, NoMsgsReceived) -> do
@@ -1049,36 +1046,44 @@ querySMWith rparser conn qry = join $ runPipeline conn $ pipelineSMWith rparser 
 -- if it can't do that. Then runs the continuation.
 -- DO NOT CALL THIS FUNCTION WHILE HOLDING THE CONTROL-MSGS-LOCK, because it needs to wait/block
 -- until the pipeline is ready, which won't happen if we're holding the control-msgs-lock.
-sendPipeline :: HPgConnection -> NonEmpty (ByteString, QueryProtocol, Maybe (EncodingContext -> String)) -> (InternalConnectionState -> EncodingContext -> [SomeMessage]) -> STM () -> (NonEmpty QueryId -> IO a) -> IO a
-sendPipeline conn queriesBeingSent allMsgs onMsgsSentTxn continuation = do
+sendPipeline :: HPgConnection -> NonEmpty (ByteString, QueryProtocol, Maybe (EncodingContext -> Either String PreparedStatementName)) -> (InternalConnectionState -> EncodingContext -> [SomeMessage]) -> STM () -> (NonEmpty QueryId -> IO a) -> IO a
+sendPipeline conn queriesToSend allMsgs onMsgsSentTxn continuation = do
   thisWeakThreadId <- getMyWeakThreadId
-  qryIds <- waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline queriesBeingSent) $ \(nextId, lastId) -> do
+  qryIds <- waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline queriesToSend) $ \(nextId, lastId) -> do
+    -- The encodingContext could live within internalConnectionState or be a TVar. It gets read
+    -- from and update very infrequently, so no big reason for it to be its own MVar.
+    -- Although, in the end, it probably doesn't matter much
+    sttv <- STM.atomically $ STM.readTVar conn.internalConnectionState
+    encCtx <- readMVar conn.encodingContext
     -- If this thread is interrupted now, it is ok: only `totalQueriesSent` was bumped, but `currentPipeline`
     -- is still empty (it will be modified once we send all control messages to postgres).
     -- This is Note [Only modify totalQueriesSent]
-    let newPipelineList = zipWith (\queryIdentifier (queryText, queryProtocol, queryPrepStmtName) -> QueryState {queryIdentifier, queryText, queryOwner = thisWeakThreadId, queryProtocol, queryPrepStmtName, responseMsgsState = NoMsgsReceived}) [nextId .. lastId] (NE.toList queriesBeingSent)
-    case NE.nonEmpty newPipelineList of
-      Nothing -> throwIrrecoverableError "Bug in Hpgsql: empty newPipeline to be sent"
-      Just newPipeline -> do
-        -- The encodingContext could live within internalConnectionState or be a TVar. It gets read
-        -- from and update very infrequently, so no big reason for it to be its own MVar.
-        -- Although, in the end, it probably doesn't matter much
-        sttv <- STM.atomically $ STM.readTVar conn.internalConnectionState
-        encCtx <- readMVar conn.encodingContext
-        atomicallySendControlMsgs_
-          conn
-          ( allMsgs sttv encCtx,
-            do
-              st <- STM.readTVar (internalConnectionState conn)
-              (_, txnStatusRightBeforeSendingPipeline) <- fullTransactionStatus (internalConnectionState conn)
-              STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = NE.toList newPipeline, transactionStatusBeforeCurrentPipeline = txnStatusRightBeforeSendingPipeline}
-              onMsgsSentTxn -- Caller-supplied
-          )
-        debugPrint $ "+++ Sent QueryIds " ++ show [nextId .. lastId]
-        pure $ fmap queryIdentifier newPipeline
+    newPipeline <-
+      zipWithNE_M
+        ( \queryIdentifier (queryText, queryProtocol, queryPrepStmtName) -> do
+            computedPrepStmtName :: Maybe PreparedStatementName <- case queryPrepStmtName of
+              Nothing -> pure Nothing
+              Just prepFn -> case prepFn encCtx of
+                Left err -> throwIrrecoverableErrorWithStatement queryText (Text.pack err)
+                Right pn -> pure $ Just pn
+            pure $ QueryState {queryIdentifier, queryText, queryOwner = thisWeakThreadId, queryProtocol, queryPrepStmtName = computedPrepStmtName, responseMsgsState = NoMsgsReceived}
+        )
+        (nextId :| [nextId + 1 .. lastId])
+        queriesToSend
+    atomicallySendControlMsgs_
+      conn
+      ( allMsgs sttv encCtx,
+        do
+          st <- STM.readTVar (internalConnectionState conn)
+          (_, txnStatusRightBeforeSendingPipeline) <- fullTransactionStatus (internalConnectionState conn)
+          STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = NE.toList newPipeline, transactionStatusBeforeCurrentPipeline = txnStatusRightBeforeSendingPipeline}
+          onMsgsSentTxn -- Caller-supplied
+      )
+    debugPrint $ "+++ Sent QueryIds " ++ show [nextId .. lastId]
+    pure $ fmap queryIdentifier newPipeline
   continuation qryIds
   where
-    getUniqueQueryStatesForNewPipeline :: NonEmpty (ByteString, QueryProtocol, Maybe (EncodingContext -> String)) -> STM (QueryId, QueryId)
+    getUniqueQueryStatesForNewPipeline :: NonEmpty (ByteString, QueryProtocol, Maybe (EncodingContext -> Either String PreparedStatementName)) -> STM (QueryId, QueryId)
     getUniqueQueryStatesForNewPipeline (fmap (\(_, proto, _) -> proto) -> qryprotos) = do
       let sttv = internalConnectionState conn
       st <- STM.readTVar sttv
@@ -1428,14 +1433,14 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                       preparedStmtName = fmap ($ encCtx) preparedStmtHash
                    in ( if not alreadyParsed
                           then
-                            [SomeMessage $ Parse qryString (map fst paramOidsAndValues) preparedStmtName]
+                            [SomeMessage $ Parse qryString (map fst paramOidsAndValues) (show <$> preparedStmtName)]
                           else []
                       )
                         ++ [ SomeMessage $
                                Bind
                                  { paramsValuesInOrder = map snd paramOidsAndValues,
                                    resultColumnFmts = 1,
-                                   preparedStmtName
+                                   preparedStmtName = show <$> preparedStmtName
                                  },
                              SomeMessage Describe,
                              SomeMessage Execute
@@ -1447,7 +1452,7 @@ runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn 
                         ( \pnames qry ->
                             case qry.preparedStmtHash of
                               Nothing -> (pnames, toMessages False qry)
-                              Just psh -> let prepStmtName = psh encCtx in (Set.insert prepStmtName pnames, toMessages (prepStmtName `Set.member` pnames) qry)
+                              Just prepStmtName -> (Set.insert prepStmtName pnames, toMessages (prepStmtName `Set.member` pnames) qry)
                         )
                         st.preparedStatementNames
                         (NE.toList queries)

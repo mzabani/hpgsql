@@ -1,6 +1,6 @@
 module Hpgsql.Base where
 
-import Control.Monad (void)
+import Control.Monad (void, zipWithM)
 import Data.Bifunctor (second)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -66,7 +66,8 @@ whenJust m f = case m of
   Nothing -> pure ()
   Just v -> f v
 
--- whenM :: IO Bool -> IO a -> IO ()
--- whenM cond f = do
---   v <- cond
---   when v $ void f
+zipWithNE_M :: (Monad m) => (a -> b -> m c) -> NonEmpty a -> NonEmpty b -> m (NonEmpty c)
+zipWithNE_M f (a :| as) (b :| bs) = do
+  first <- f a b
+  rest <- zipWithM f as bs
+  pure $ first :| rest

@@ -14,6 +14,7 @@ module Hpgsql.Internal.InternalTypes
     -- * Query types (moved from Hpgsql.Query)
     SingleQueryFragment (..),
     Query (..),
+    PreparedStatementName,
     SingleQuery (..),
     queryToByteString,
     breakQueryIntoStatements,
@@ -142,17 +143,22 @@ instance Semigroup Query where
 instance Monoid Query where
   mempty = Query {queryString = [], queryParams = [], isPrepared = False}
 
+newtype PreparedStatementName = PreparedStatementName Int
+  deriving newtype (Eq, Ord, Show)
+
 -- | A single statement, not multiple, with dollar-numbered query arguments
 -- starting from $1.
-data SingleQuery = SingleQuery {queryString :: !ByteString, queryParams :: ![EncodingContext -> (Maybe Oid, BinaryField)], preparedStmtHash :: Maybe (EncodingContext -> String)}
+data SingleQuery = SingleQuery {queryString :: !ByteString, queryParams :: ![EncodingContext -> (Maybe Oid, BinaryField)], preparedStmtHash :: Maybe (EncodingContext -> Either String PreparedStatementName)}
 
 mkSingleQuery :: ByteString -> [EncodingContext -> (Maybe Oid, BinaryField)] -> Bool -> SingleQuery
-mkSingleQuery queryString queryParams isPrepared = SingleQuery {queryString, queryParams, preparedStmtHash = if isPrepared then Just (\encCtx -> show $ prepStmtHash encCtx) else Nothing}
+mkSingleQuery queryString queryParams isPrepared = SingleQuery {queryString, queryParams, preparedStmtHash = if isPrepared then Just prepStmtHash else Nothing}
   where
     -- A prepared statement's hash includes the query text and argument types in order.
     -- Unclear what happens with unspecified type arguments.. I wonder if that's a problem
     -- in practice, as partially complete TypeInfo caches might produce `Nothing` for OIDs.
-    prepStmtHash encCtx = let paramOids :: [Maybe Oid] = map (fst . ($ encCtx)) queryParams in hash (queryString, paramOids)
+    prepStmtHash encCtx = case traverse (fst . ($ encCtx)) queryParams of
+      Nothing -> Left "There are unknown PG type OIDs as query arguments, and this could lead to undefined behavior. Make sure you're using fillTypeInfoCache=True in your connection, or if you're creating custom types in your sessions, that you are calling fillTypeInfoCache after your create them to refresh the internal TypeInfo cache."
+      Just (paramOids :: [Oid]) -> Right $ PreparedStatementName $ hash (queryString, paramOids)
 
 instance Show SingleQuery where
   -- Careful not exposing query arguments
@@ -285,9 +291,10 @@ data ConnectOpts = ConnectOpts
     -- field encoders.
     -- The default is True. You should only set it to False if you really
     -- know what you're doing, because:
-    -- - Class instances of custom types can stop working.
-    -- - Prepared statements with custom types might throw errors or even lead
-    --   to undefined behaviour in some cases.
+    -- - FromPgField and ToPgField instances of custom types can stop working.
+    -- - Prepared statements with custom types might throw errors.
+    -- If you're extremely latency sensitive, you can run `refreshTypeInfoCache`
+    -- yourself at a moment suitable to you.
     fillTypeInfoCache :: !Bool,
     -- | The minimum amount of bytes to ask for when receiving from the socket.
     -- Note that Hpgsql's internal buffer may grow beyond this to accommodate
@@ -445,7 +452,7 @@ data QueryState = QueryState
   { queryIdentifier :: !QueryId,
     queryText :: !ByteString,
     queryProtocol :: !QueryProtocol,
-    queryPrepStmtName :: Maybe (EncodingContext -> String),
+    queryPrepStmtName :: Maybe PreparedStatementName,
     queryOwner :: !WeakThreadId,
     -- | Storing every single "control" (i.e. not `DataRow`) message received for each query
     -- means we can continue to drain its results from another thread at anytime, which is
@@ -470,7 +477,7 @@ data InternalConnectionState = InternalConnectionState
     -- is already a TVar? This is unnecessary and could live out of
     -- InternalConnectionState.
     notificationsReceived :: !(TQueue NotificationResponse),
-    preparedStatementNames :: Set String,
+    preparedStatementNames :: Set PreparedStatementName,
     transactionStatusBeforeCurrentPipeline :: !TransactionStatus
   }
 
