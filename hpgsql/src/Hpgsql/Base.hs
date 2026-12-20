@@ -71,3 +71,10 @@ zipWithNE_M f (a :| as) (b :| bs) = do
   first <- f a b
   rest <- zipWithM f as bs
   pure $ first :| rest
+
+-- | Returns a `Nothing` unless the two provided lists have the same length.
+zipAssertSameLengths :: [a] -> [b] -> Maybe [(a, b)]
+zipAssertSameLengths [] [] = Just []
+zipAssertSameLengths [] (_ : _) = Nothing
+zipAssertSameLengths (_ : _) [] = Nothing
+zipAssertSameLengths (a : as) (b : bs) = ((a, b) :) <$> zipAssertSameLengths as bs
