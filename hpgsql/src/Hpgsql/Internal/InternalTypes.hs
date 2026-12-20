@@ -464,7 +464,7 @@ instance Show QueryState where
   show qs = show (qs.queryIdentifier, qs.queryText, qs.queryProtocol, if isJust qs.queryPrepStmtName then "Prepared" :: String else "Not prepared", qs.queryOwner, qs.responseMsgsState)
 
 data InternalConnectionState = InternalConnectionState
-  { totalQueriesSent :: !Integer,
+  { nextQueryId :: !Integer,
     -- | We support only one pipeline sent to the backend at a time.
     currentPipeline :: ![QueryState],
     -- | In cases like when an asynchronous exception interrupts a `withTransaction`

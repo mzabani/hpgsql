@@ -260,7 +260,7 @@ internalConnectOrCancel connectOrCancel connOpts originalConnStr@ConnectionStrin
       currentConnectionState <-
         STM.newTVarIO $
           InternalConnectionState
-            { totalQueriesSent = 0,
+            { nextQueryId = 0,
               currentPipeline = [],
               notificationsReceived = notifQueue,
               mustIssueRollbackBeforeNextCommand = False,
@@ -1058,17 +1058,16 @@ sendPipeline ::
   -- statement to be sent. The ability to fail through a `Left` value exists because
   -- it's reasonable to abort in case the TypeInfo cache does not have enough information in some cases, e.g.
   -- to build prepared statement names, which needs type OIDs for every type argument.
-  (InternalConnectionState -> EncodingContext -> Either (ByteString, String) ([(ByteString, QueryProtocol, Maybe PreparedStatementName)], [SomeMessage])) ->
+  (InternalConnectionState -> Either (ByteString, String) ([(ByteString, QueryProtocol, Maybe PreparedStatementName)], [SomeMessage])) ->
   STM () ->
   IO [QueryId]
 sendPipeline conn mkQueryStateAndMsgs onMsgsSentTxn = do
   thisWeakThreadId <- getMyWeakThreadId
   waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
-    -- If this thread is interrupted now, it is ok: only `totalQueriesSent` was bumped, but `currentPipeline`
+    -- Note [Only modify nextQueryId]
+    -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    -- If this thread is interrupted now, it is ok: only `nextQueryId` was bumped, but `currentPipeline`
     -- is still empty (it will be modified once we send all control messages to postgres).
-    -- This is Note [Only modify totalQueriesSent]
-    -- TODO: Couldn't we now run the whole STM transaction inside `atomicallySendControlMsgs_`
-    -- instead of this two-step process of modifying totalQueriesSent?
     atomicallySendControlMsgs_
       conn
       ( allMsgs,
@@ -1084,18 +1083,16 @@ sendPipeline conn mkQueryStateAndMsgs onMsgsSentTxn = do
     getUniqueQueryStatesForNewPipeline :: WeakThreadId -> STM ([QueryState], [SomeMessage])
     getUniqueQueryStatesForNewPipeline thisWeakThreadId = do
       st <- STM.readTVar conn.internalConnectionState
-      let encCtx = st.encodingContext
-      when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError "Bug in Hpgsql: the connection should be ready for a new pipeline due to loopUntilNoPipeline"
       -- Reserve N ids
-      let nextId = QueryId st.totalQueriesSent
+      let nextId = QueryId st.nextQueryId
           mkQueryState queryIdentifier (queryText, queryProtocol, queryPrepStmtName) = QueryState {queryIdentifier, queryText, queryProtocol, queryPrepStmtName, queryOwner = thisWeakThreadId, responseMsgsState = NoMsgsReceived}
-      (newPipeline, allMsgs) <- case mkQueryStateAndMsgs st encCtx of
+      (newPipeline, allMsgs) <- case mkQueryStateAndMsgs st of
         Left (problematicQuery, err) -> throwIrrecoverableErrorWithStatement problematicQuery (Text.pack err)
         Right (allStmts, allMsgs) -> pure (zipWith mkQueryState [nextId ..] allStmts, allMsgs)
-      -- We only modify `totalQueriesSent` in our internal state in this STM transaction.
-      -- Check why in Note [Only modify totalQueriesSent]
+      -- We only modify `nextQueryId` in our internal state in this STM transaction.
+      -- Check why in Note [Only modify nextQueryId]
       let numQueries = length newPipeline
-      STM.writeTVar conn.internalConnectionState (st {totalQueriesSent = totalQueriesSent st + fromIntegral numQueries})
+      STM.writeTVar conn.internalConnectionState (st {nextQueryId = st.nextQueryId + fromIntegral numQueries})
       pure (newPipeline, allMsgs)
 
 -- | Checks there is no active pipeline and runs the supplied function with the control-msg lock when there
@@ -1426,15 +1423,15 @@ runPipelineInternal conn (Pipeline queries run) onMsgsSentTxn = do
   qryIds <-
     sendPipeline
       conn
-      ( \st encCtx ->
+      ( \st ->
           let computedPrepStmtName :: SingleQuery -> Either String (Maybe PreparedStatementName)
               computedPrepStmtName stmt = case stmt.preparedStmtHash of
                 Nothing -> Right Nothing
-                Just prepFn -> case prepFn encCtx of
+                Just prepFn -> case prepFn st.encodingContext of
                   Left err -> Left err
                   Right pn -> Right $ Just pn
               toMessages alreadyParsed stmt prepName =
-                let paramOidsAndValues = map ($ encCtx) stmt.queryParams
+                let paramOidsAndValues = map ($ st.encodingContext) stmt.queryParams
                  in ( if alreadyParsed
                         then []
                         else
@@ -1591,8 +1588,8 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
   qryIds <-
     sendPipeline
       conn
-      ( \_st encCtx ->
-          let paramOidsAndValues = map ($ encCtx) queryParams
+      ( \st ->
+          let paramOidsAndValues = map ($ st.encodingContext) queryParams
            in Right
                 ( [(queryString, CopyQuery StillCopying, Nothing)],
                   [ SomeMessage $ Parse queryString (map fst paramOidsAndValues) Nothing,

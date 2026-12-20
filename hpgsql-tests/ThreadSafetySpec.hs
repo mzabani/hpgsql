@@ -391,7 +391,7 @@ interruptingQueryInsideTransactionPreservesSemantics conn = withRollback conn $ 
 interruptingCopyInsideTransactionDoesNotPreserveSemantics :: HPgConnection -> IO ()
 interruptingCopyInsideTransactionDoesNotPreserveSemantics conn = do
   -- The last "execute" inside `go` will throw an IrrecoverableError
-  withRollback conn go `shouldThrow` irrecoverableErrorWithMsg "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics preserving action possible."
+  withRollback conn go `shouldThrow` irrecoverableErrorWithMsg "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics-preserving action possible."
   where
     go = do
       execute_ conn [sql|CREATE TABLE employee (employee_id SERIAL PRIMARY KEY, employee_name TEXT NOT NULL);|]
