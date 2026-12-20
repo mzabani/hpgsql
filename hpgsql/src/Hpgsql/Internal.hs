@@ -1060,11 +1060,10 @@ sendPipeline ::
   -- to build prepared statement names, which needs type OIDs for every type argument.
   (InternalConnectionState -> EncodingContext -> Either (ByteString, String) ([(ByteString, QueryProtocol, Maybe PreparedStatementName)], [SomeMessage])) ->
   STM () ->
-  ([QueryId] -> IO a) ->
-  IO a
-sendPipeline conn mkQueryStateAndMsgs onMsgsSentTxn continuation = do
+  IO [QueryId]
+sendPipeline conn mkQueryStateAndMsgs onMsgsSentTxn = do
   thisWeakThreadId <- getMyWeakThreadId
-  qryIds <- waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
+  waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
     -- If this thread is interrupted now, it is ok: only `totalQueriesSent` was bumped, but `currentPipeline`
     -- is still empty (it will be modified once we send all control messages to postgres).
     -- This is Note [Only modify totalQueriesSent]
@@ -1081,7 +1080,6 @@ sendPipeline conn mkQueryStateAndMsgs onMsgsSentTxn continuation = do
       )
     debugPrint $ "+++ Sent pipeline with " ++ show (length newPipeline) ++ " statements"
     pure $ fmap queryIdentifier newPipeline
-  continuation qryIds
   where
     getUniqueQueryStatesForNewPipeline :: WeakThreadId -> STM ([QueryState], [SomeMessage])
     getUniqueQueryStatesForNewPipeline thisWeakThreadId = do
@@ -1126,7 +1124,7 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
     (const $ pure ())
     $ \(txnStatusBeforePipeline, mustIssueRollback, isCopyCommand) -> do
       whenJust isCopyCommand $ \copyCmd ->
-        when (not (null queriesToDrain) && txnStatusBeforePipeline == TransInTrans) $ throwIrrecoverableErrorWithStatement copyCmd "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics preserving action possible."
+        when (not (null queriesToDrain) && txnStatusBeforePipeline == TransInTrans) $ throwIrrecoverableErrorWithStatement copyCmd "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics-preserving action possible."
       -- We don't want to send cancellation requests if we're in an explicit transaction
       -- because that would put the transaction in TransInError, which is not semantics-preserving
       -- (so in that case we let statements complete and just drain them).
@@ -1424,47 +1422,48 @@ runPipeline conn pip = runPipelineInternal conn pip (pure ())
 -- | Sends a Pipeline coupled with an STM transaction that runs when
 -- the messages cross the userspace/kernel frontier (aka "are sent").
 runPipelineInternal :: HPgConnection -> Pipeline a -> STM () -> IO a
-runPipelineInternal conn (Pipeline queries run) onMsgsSentTxn =
-  sendPipeline
-    conn
-    ( \st encCtx ->
-        let computedPrepStmtName :: SingleQuery -> Either String (Maybe PreparedStatementName)
-            computedPrepStmtName stmt = case stmt.preparedStmtHash of
-              Nothing -> Right Nothing
-              Just prepFn -> case prepFn encCtx of
+runPipelineInternal conn (Pipeline queries run) onMsgsSentTxn = do
+  qryIds <-
+    sendPipeline
+      conn
+      ( \st encCtx ->
+          let computedPrepStmtName :: SingleQuery -> Either String (Maybe PreparedStatementName)
+              computedPrepStmtName stmt = case stmt.preparedStmtHash of
+                Nothing -> Right Nothing
+                Just prepFn -> case prepFn encCtx of
+                  Left err -> Left err
+                  Right pn -> Right $ Just pn
+              toMessages alreadyParsed stmt prepName =
+                let paramOidsAndValues = map ($ encCtx) stmt.queryParams
+                 in ( if alreadyParsed
+                        then []
+                        else
+                          [SomeMessage $ Parse stmt.queryString (map fst paramOidsAndValues) (show <$> prepName)]
+                    )
+                      ++ [ SomeMessage $
+                             Bind
+                               { paramsValuesInOrder = map snd paramOidsAndValues,
+                                 resultColumnFmts = 1,
+                                 preparedStmtName = show <$> prepName
+                               },
+                           SomeMessage Describe,
+                           SomeMessage Execute
+                         ]
+              toQry stmt mPrepStmtName = (stmt.queryString, ExtendedQuery, mPrepStmtName)
+           in case foldM
+                ( \(pnames, allStmts, allMsgs) qry ->
+                    case computedPrepStmtName qry of
+                      Right Nothing -> Right (pnames, allStmts ++ [toQry qry Nothing], allMsgs ++ toMessages False qry Nothing)
+                      Right mPrepName@(Just prepStmtName) -> Right (Set.insert prepStmtName pnames, allStmts ++ [toQry qry mPrepName], allMsgs ++ toMessages (prepStmtName `Set.member` pnames) qry mPrepName)
+                      Left err -> Left (qry.queryString, err)
+                )
+                (st.preparedStatementNames, [], [])
+                queries of
                 Left err -> Left err
-                Right pn -> Right $ Just pn
-            toMessages alreadyParsed stmt prepName =
-              let paramOidsAndValues = map ($ encCtx) stmt.queryParams
-               in ( if alreadyParsed
-                      then []
-                      else
-                        [SomeMessage $ Parse stmt.queryString (map fst paramOidsAndValues) (show <$> prepName)]
-                  )
-                    ++ [ SomeMessage $
-                           Bind
-                             { paramsValuesInOrder = map snd paramOidsAndValues,
-                               resultColumnFmts = 1,
-                               preparedStmtName = show <$> prepName
-                             },
-                         SomeMessage Describe,
-                         SomeMessage Execute
-                       ]
-            toQry stmt mPrepStmtName = (stmt.queryString, ExtendedQuery, mPrepStmtName)
-         in case foldM
-              ( \(pnames, allStmts, allMsgs) qry ->
-                  case computedPrepStmtName qry of
-                    Right Nothing -> Right (pnames, allStmts ++ [toQry qry Nothing], allMsgs ++ toMessages False qry Nothing)
-                    Right mPrepName@(Just prepStmtName) -> Right (Set.insert prepStmtName pnames, allStmts ++ [toQry qry mPrepName], allMsgs ++ toMessages (prepStmtName `Set.member` pnames) qry mPrepName)
-                    Left err -> Left (qry.queryString, err)
-              )
-              (st.preparedStatementNames, [], [])
-              queries of
-              Left err -> Left err
-              Right (_, allStmts, msgsPerStmt) -> if null allStmts then Right ([], []) else Right (allStmts, msgsPerStmt ++ [SomeMessage Sync])
-    )
-    onMsgsSentTxn
-    $ \qryIds -> pure $ run conn qryIds
+                Right (_, allStmts, msgsPerStmt) -> if null allStmts then Right ([], []) else Right (allStmts, msgsPerStmt ++ [SomeMessage Sync])
+      )
+      onMsgsSentTxn
+  pure $ run conn qryIds
 
 data WhichRowDecoder a = ApplicativeRowDecoder !([FieldInfo] -> RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
 
@@ -1589,22 +1588,24 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
   -- run in a different implicit transaction, which could be unexpected.
   whenNonEmpty firstQueries $ const $ throwIrrecoverableError "Query for COPY must not have other SQL statements"
   thisThreadId <- getMyWeakThreadId
-  sendPipeline
-    conn
-    ( \_st encCtx ->
-        let paramOidsAndValues = map ($ encCtx) queryParams
-         in Right
-              ( [(queryString, CopyQuery StillCopying, Nothing)],
-                [ SomeMessage $ Parse queryString (map fst paramOidsAndValues) Nothing,
-                  SomeMessage $ Bind {paramsValuesInOrder = map snd paramOidsAndValues, resultColumnFmts = 0, preparedStmtName = Nothing},
-                  -- We don't send Msgs.Describe because we expect CopyInResponse in place of NoData
-                  SomeMessage Execute,
-                  SomeMessage Sync
-                ]
-              )
-    )
-    (pure ())
-    $ \(qryId : _) -> do
+  qryIds <-
+    sendPipeline
+      conn
+      ( \_st encCtx ->
+          let paramOidsAndValues = map ($ encCtx) queryParams
+           in Right
+                ( [(queryString, CopyQuery StillCopying, Nothing)],
+                  [ SomeMessage $ Parse queryString (map fst paramOidsAndValues) Nothing,
+                    SomeMessage $ Bind {paramsValuesInOrder = map snd paramOidsAndValues, resultColumnFmts = 0, preparedStmtName = Nothing},
+                    -- We don't send Msgs.Describe because we expect CopyInResponse in place of NoData
+                    SomeMessage Execute,
+                    SomeMessage Sync
+                  ]
+                )
+      )
+      (pure ())
+  case qryIds of
+    [qryId] -> do
       -- Keep receiving until we're either in copy-in mode (CopyInResponse) or Parse/Bind/
       -- Execute failed and we've drained all the way to ReadyForQuery
       let receiveUntilCopyReadyOrError = do
@@ -1626,6 +1627,7 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
           -- This is an internal method, and this expectation is part of
           -- our contract.
           copyFn qryId
+    _ -> throwIrrecoverableErrorWithStatement queryString "Internal error in Hpgsql: expected one QueryId for a COPY statement"
 
 -- | Copies rows into a table with the binary COPY protocol.
 -- This must be a "COPY table FROM STDIN WITH (FORMAT BINARY)"-like statement.
