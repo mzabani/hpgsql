@@ -1,15 +1,18 @@
 module PreparedStatementsSpec where
 
-import Control.Monad (forM_)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (cancel, withAsync)
+import Control.Exception.Safe (SomeException, fromException, try)
+import Control.Monad (forM, forM_, replicateM)
 import Data.Int (Int32)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (isJust)
 import Data.Text (Text)
-import DbUtils (aroundConn, pgErrorMustContain, withRollback)
+import DbUtils (aroundConn, irrecoverableErrorWithMsg, irrecoverableErrorWithMsgAndStmt, pgErrorMustContain, withRollback)
 import GHC.Float (castFloatToWord32)
-import Hpgsql (ErrorDetail (..), HPgConnection, query, query1)
+import Hpgsql (ErrorDetail (..), HPgConnection, PostgresError, execute_, query, query1)
 import Hpgsql.Connection (ResetConnectionOpts (..), resetConnectionState)
-import Hpgsql.Encoding (ToPgField, rowDecoder)
+import Hpgsql.Encoding (FieldEncoder (..), ToPgField (..), rowDecoder)
 import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..))
 import Hpgsql.Pipeline (pipeline, runPipeline)
 import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, mkQuery, nonPreparedStatement, preparedStatement, sql, sqlPrep, vALUES)
@@ -48,6 +51,37 @@ spec = do
       let q = preparedStatement [sql|SELECT 1; SELECT 2; SELECT 3|]
       q.isPrepared `shouldBe` True
       assertIsPreparedPropagation q
+
+  -- `untypedFieldEncoder`/`compositeTypeEncoder`-style encoders (deliberately `toTypeOid =
+  -- \_ -> Nothing`, to let Postgres infer the type) can no longer silently collide across
+  -- different types at the same prepared query shape: computing a prepared statement's name
+  -- now requires every parameter's OID to be resolvable, and raises a clear,
+  -- `IrrecoverableHpgsqlError` up front (naming the offending statement) instead of a hash
+  -- collision -- or the confusing low-level protocol errors/silent corruption that collision
+  -- used to cause. Non-prepared (`sql`) queries are untouched: `preparedStmtHash` is `Nothing`
+  -- for those regardless, so the OID-resolvability check never runs for them.
+  aroundConn $ describe "Unresolved-OID encoders (untypedFieldEncoder-style)" $ do
+    it "sqlPrep raises a clear error up front instead of silently colliding/corrupting" $ \conn -> do
+      (query1 conn [sqlPrep|SELECT #{UntypedTxt "hello"}|] :: IO (Only Text))
+        `shouldThrow` irrecoverableErrorWithMsgAndStmt "SELECT $1" "unknown PG type OIDs"
+
+    it "sql (non-prepared) is unaffected by the OID-resolvability check" $ \conn -> do
+      query1 conn [sql|SELECT #{UntypedTxt "hello"}|] `shouldReturn` Only ("hello" :: Text)
+
+    -- `runPipelineInternal` used to short-circuit entirely for an empty `Pipeline` (one
+    -- reducing to zero actual `SingleQuery`s, e.g. built from `pure x` alone, with no
+    -- `pipeline`/`pipelineExec` calls combined in): `case mQueries of Nothing -> pure $ run
+    -- conn []; ...`. That short-circuit got dropped while threading `sendPipeline`'s new
+    -- `mkQueryStateAndMsgs` callback through: `sendPipeline` is now called unconditionally
+    -- with `numQueriesToSend = 0`, which still sends a bare `Sync` message over the wire
+    -- (nothing stops `[SomeMessage Sync]` from being the sole outgoing message). The
+    -- resulting `ReadyForQuery` response has no `QueryId` to be associated with (since
+    -- `currentPipeline` is `[]`), so it's left unconsumed on the socket and corrupts the
+    -- very next operation on the connection.
+    it "REGRESSION: an empty pipeline (zero real queries) leaves the connection unusable for the next query" $ \conn -> do
+      runPipeline conn (pure (42 :: Int)) `shouldReturn` 42
+      execute_ conn "SELECT 1"
+        `shouldThrow` irrecoverableErrorWithMsg "Could not parse postgres message with ident char 'Z'"
 
   aroundConn $ describe "Running prepared queries" $ do
     it "Prepared query without arguments running twice in the same pipeline for the first time" $ \conn -> forM_ [1, 2 :: Int] $ const $ do
@@ -121,6 +155,56 @@ spec = do
               }
         )
       query1 conn (genericSelect (2 :: Int)) `shouldReturn` Only (2 :: Int)
+
+    -- `resetConnectionState`'s cache-clearing calls (`clearInternalNotificationQueue`,
+    -- `clearInternalPreparedStmtsCache`) are plain, unprotected statements that run
+    -- \*after* the interruptible network round-trip (`runPipeline conn (...) >>= sequence_`)
+    -- that actually sends "DEALLOCATE ALL; DISCARD PLANS;" to the server -- there's no
+    -- `mask`/`bracket`/`finally` tying them together. An async exception (e.g. a
+    -- `timeout`, or another thread cancelling this one) landing after the server has
+    -- processed the SQL but before these calls run leaves the exact same desync this
+    -- commit just fixed: the server has forgotten the prepared statements, but hpgsql's
+    -- local cache still believes they exist. The exact delay that lands in this window
+    -- is machine/load-dependent, so we sweep a range and only require that the known
+    -- failure mode (26000 "prepared statement ... does not exist") shows up at least once.
+    it "GAP: interrupting resetConnectionState mid-flight can leave the local prepared-statement cache stale" $ \conn -> do
+      let isStaleCacheError (Left e) = maybe False (pgErrorMustContain "SELECT $1" [(ErrorCode, "26000")]) (fromException e)
+          isStaleCacheError (Right (Only (_ :: Int))) = False
+          oneSweep = do
+            results <- forM [1 .. 400 :: Int] $ \i -> try @_ @SomeException $ do
+              let delayUs = i * 5
+              query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
+              withAsync
+                ( resetConnectionState
+                    conn
+                    ( Just
+                        ResetConnectionOpts
+                          { closeAllCursors = True,
+                            resetAll = True,
+                            resetRole = True,
+                            deallocatePreparedStmts = True,
+                            unlistenAll = True,
+                            releaseAdvisoryLocks = True,
+                            discardTempTables = True,
+                            discardSequences = True,
+                            checkTransactionState = True
+                          }
+                    )
+                )
+                $ \a -> threadDelay delayUs >> cancel a
+              query1 conn (genericSelect (2 :: Int)) :: IO (Only Int)
+            pure $ any isStaleCacheError results
+      -- The exact delay that lands in the vulnerable window varies by machine/load,
+      -- so retry the whole sweep a few times before giving up.
+      foundIt <- or <$> replicateM 5 oneSweep
+      foundIt `shouldBe` True
+
+-- Reports `toTypeOid = \_ -> Nothing`, same as the public
+-- `untypedFieldEncoder`/`compositeTypeEncoder` APIs, to let Postgres infer the type.
+newtype UntypedTxt = UntypedTxt Text
+
+instance ToPgField UntypedTxt where
+  fieldEncoder = FieldEncoder {toTypeOid = \_ -> Nothing, toPgField = \encCtx (UntypedTxt t) -> fieldEncoder.toPgField encCtx t}
 
 genericSelect :: (ToPgField a) => a -> Query
 genericSelect x = [sqlPrep|SELECT #{x}|]

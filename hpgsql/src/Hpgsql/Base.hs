@@ -1,6 +1,6 @@
 module Hpgsql.Base where
 
-import Control.Monad (void, zipWithM)
+import Control.Monad (void)
 import Data.Bifunctor (second)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -65,16 +65,3 @@ whenJust :: (Applicative m) => Maybe a -> (a -> m ()) -> m ()
 whenJust m f = case m of
   Nothing -> pure ()
   Just v -> f v
-
-zipWithNE_M :: (Monad m) => (a -> b -> m c) -> NonEmpty a -> NonEmpty b -> m (NonEmpty c)
-zipWithNE_M f (a :| as) (b :| bs) = do
-  first <- f a b
-  rest <- zipWithM f as bs
-  pure $ first :| rest
-
--- | Returns a `Nothing` unless the two provided lists have the same length.
-zipAssertSameLengths :: [a] -> [b] -> Maybe [(a, b)]
-zipAssertSameLengths [] [] = Just []
-zipAssertSameLengths [] (_ : _) = Nothing
-zipAssertSameLengths (_ : _) [] = Nothing
-zipAssertSameLengths (a : as) (b : bs) = ((a, b) :) <$> zipAssertSameLengths as bs

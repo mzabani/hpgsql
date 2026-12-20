@@ -478,7 +478,8 @@ data InternalConnectionState = InternalConnectionState
     -- InternalConnectionState.
     notificationsReceived :: !(TQueue NotificationResponse),
     preparedStatementNames :: Set PreparedStatementName,
-    transactionStatusBeforeCurrentPipeline :: !TransactionStatus
+    transactionStatusBeforeCurrentPipeline :: !TransactionStatus,
+    encodingContext :: !EncodingContext
   }
 
 -- ------------------------------------------------------------------
@@ -493,7 +494,6 @@ data HPgConnection = HPgConnection
     socketMutex :: !Mutex,
     originalConnStr :: !ConnectionString,
     connectedTo :: !AddrInfo,
-    encodingContext :: !(MVar EncodingContext),
     parameterStatusMap :: !(MVar (Map Text Text)),
     internalConnectionState :: !(TVar InternalConnectionState),
     connPid :: !Int32,
