@@ -52,36 +52,25 @@ spec = do
       q.isPrepared `shouldBe` True
       assertIsPreparedPropagation q
 
-  -- `untypedFieldEncoder`/`compositeTypeEncoder`-style encoders (deliberately `toTypeOid =
-  -- \_ -> Nothing`, to let Postgres infer the type) can no longer silently collide across
-  -- different types at the same prepared query shape: computing a prepared statement's name
-  -- now requires every parameter's OID to be resolvable, and raises a clear,
-  -- `IrrecoverableHpgsqlError` up front (naming the offending statement) instead of a hash
-  -- collision -- or the confusing low-level protocol errors/silent corruption that collision
-  -- used to cause. Non-prepared (`sql`) queries are untouched: `preparedStmtHash` is `Nothing`
-  -- for those regardless, so the OID-resolvability check never runs for them.
-  aroundConn $ describe "Unresolved-OID encoders (untypedFieldEncoder-style)" $ do
-    it "sqlPrep raises a clear error up front instead of silently colliding/corrupting" $ \conn -> do
+  aroundConn $ describe "Unresolved PG types" $ do
+    it "sqlPrep throws when PG types cannot be resolved" $ \conn -> do
+      -- we use a hash of query text and type OIDs for prepared statements' names.
+      -- When PG types can't be resolved by hpgsql (typically because they're not in
+      -- the TypeInfo cache), the hashes could collide for different SQL statements
+      -- with same text but different PG types involved.
+      -- This could cause postgres to throw errors at best, or nasty corruption at
+      -- worse when running with arguments of different types but same sizes.
+      -- So we made a choice to throw in that case, explicitly.
+      -- That should be alright because this exception still requires:
+      -- - Users not to refresh the typeInfo cache when connecting, which is not the default.
+      -- - Users not to call refreshTypeInfoCache themselves when using a non-default option.
+      -- - Users to ignore the many docs saying that stuff breaks when you do that.
+      -- - Users using custom types and prepared statements together.
       (query1 conn [sqlPrep|SELECT #{UntypedTxt "hello"}|] :: IO (Only Text))
-        `shouldThrow` irrecoverableErrorWithMsgAndStmt "SELECT $1" "unknown PG type OIDs"
+        `shouldThrow` irrecoverableErrorWithMsgAndStmt "SELECT $1" "There are unknown PG type OIDs as query arguments"
 
-    it "sql (non-prepared) is unaffected by the OID-resolvability check" $ \conn -> do
+    it "sql (non-prepared) is unaffected by unknown types" $ \conn -> do
       query1 conn [sql|SELECT #{UntypedTxt "hello"}|] `shouldReturn` Only ("hello" :: Text)
-
-    -- `runPipelineInternal` used to short-circuit entirely for an empty `Pipeline` (one
-    -- reducing to zero actual `SingleQuery`s, e.g. built from `pure x` alone, with no
-    -- `pipeline`/`pipelineExec` calls combined in): `case mQueries of Nothing -> pure $ run
-    -- conn []; ...`. That short-circuit got dropped while threading `sendPipeline`'s new
-    -- `mkQueryStateAndMsgs` callback through: `sendPipeline` is now called unconditionally
-    -- with `numQueriesToSend = 0`, which still sends a bare `Sync` message over the wire
-    -- (nothing stops `[SomeMessage Sync]` from being the sole outgoing message). The
-    -- resulting `ReadyForQuery` response has no `QueryId` to be associated with (since
-    -- `currentPipeline` is `[]`), so it's left unconsumed on the socket and corrupts the
-    -- very next operation on the connection.
-    it "REGRESSION: an empty pipeline (zero real queries) leaves the connection unusable for the next query" $ \conn -> do
-      runPipeline conn (pure (42 :: Int)) `shouldReturn` 42
-      execute_ conn "SELECT 1"
-        `shouldThrow` irrecoverableErrorWithMsg "Could not parse postgres message with ident char 'Z'"
 
   aroundConn $ describe "Running prepared queries" $ do
     it "Prepared query without arguments running twice in the same pipeline for the first time" $ \conn -> forM_ [1, 2 :: Int] $ const $ do
@@ -198,6 +187,32 @@ spec = do
       -- so retry the whole sweep a few times before giving up.
       foundIt <- or <$> replicateM 5 oneSweep
       foundIt `shouldBe` True
+
+    -- Postgres's extended-query `Parse` creates a SESSION-scoped prepared statement
+    -- that is NOT undone by a later error in the same pipeline, nor by a transaction
+    -- ROLLBACK -- not even for the exact statement whose own Bind/Execute is what
+    -- failed. Verified directly against `pg_prepared_statements`. This is why it's
+    -- correct for hpgsql to record a statement as "prepared" in its local cache the
+    -- moment `ParseComplete` is received, without waiting to see whether that
+    -- statement (or a later one in the same pipeline/transaction) ultimately succeeds.
+    it "a later pipeline statement's failure, or a transaction ROLLBACK, does not undo an earlier successful Parse" $ \conn -> do
+      Only countBefore <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
+      (getR1, getR2) <- runPipeline conn $ (,) <$> pipeline [sqlPrep|SELECT 1|] <*> pipeline [sqlPrep|SELECT 1/0|]
+      ((,) <$> getR1 <*> getR2 :: IO ([Only Int], [Only Int]))
+        `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
+      Only countAfterPipeline <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
+      countAfterPipeline `shouldBe` countBefore + 2
+      -- Both are still genuinely usable afterwards, not merely present:
+      query1 conn [sqlPrep|SELECT 1|] `shouldReturn` Only (1 :: Int)
+      (query1 conn [sqlPrep|SELECT 1/0|] :: IO (Only Int))
+        `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
+
+      -- Same, but inside an explicit transaction that gets ROLLBACK'd:
+      withRollback conn $ do
+        query1 conn [sqlPrep|SELECT 2|] `shouldReturn` Only (2 :: Int)
+        execute_ conn "SELECT 1/0" `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
+      Only countAfterRollback <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
+      countAfterRollback `shouldBe` countAfterPipeline + 1
 
 -- Reports `toTypeOid = \_ -> Nothing`, same as the public
 -- `untypedFieldEncoder`/`compositeTypeEncoder` APIs, to let Postgres infer the type.

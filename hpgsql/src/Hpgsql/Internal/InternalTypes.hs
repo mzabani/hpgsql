@@ -33,6 +33,7 @@ module Hpgsql.Internal.InternalTypes
 
     -- * Internal connection state types (moved to avoid cycles)
     InternalConnectionState (..),
+    PipelineState (..),
     WeakThreadId (..),
     QueryState (..),
     QueryId (..),
@@ -157,7 +158,7 @@ mkSingleQuery queryString queryParams isPrepared = SingleQuery {queryString, que
     -- Unclear what happens with unspecified type arguments.. I wonder if that's a problem
     -- in practice, as partially complete TypeInfo caches might produce `Nothing` for OIDs.
     prepStmtHash encCtx = case traverse (fst . ($ encCtx)) queryParams of
-      Nothing -> Left "There are unknown PG type OIDs as query arguments, and this could lead to undefined behavior. Make sure you're using fillTypeInfoCache=True in your connection, or if you're creating custom types in your sessions, that you are calling fillTypeInfoCache after your create them to refresh the internal TypeInfo cache."
+      Nothing -> Left "There are unknown PG type OIDs as query arguments, and this could lead to undefined behavior. Make sure you're using fillTypeInfoCache=True in your connection, or if you're creating custom types in your sessions, that you are calling fillTypeInfoCache after your create them to refresh the internal TypeInfo cache"
       Just (paramOids :: [Oid]) -> Right $ PreparedStatementName $ hash (queryString, paramOids)
 
 instance Show SingleQuery where
@@ -466,20 +467,26 @@ instance Show QueryState where
 data InternalConnectionState = InternalConnectionState
   { nextQueryId :: !Integer,
     -- | We support only one pipeline sent to the backend at a time.
-    currentPipeline :: ![QueryState],
+    currentPipeline :: !PipelineState,
     -- | In cases like when an asynchronous exception interrupts a `withTransaction`
     -- section, we want a "ROLLBACK" to run _before_ any next commands, to preserve
     -- the invariant that `withTransaction` ensures the started transaction is no more
     -- regardless of what happens.
     -- When such a thing happens, this field is True.
-    mustIssueRollbackBeforeNextCommand :: Bool,
+    mustIssueRollbackBeforeNextCommand :: !Bool,
     -- | How did we end up with a TQueue inside an object that
     -- is already a TVar? This is unnecessary and could live out of
     -- InternalConnectionState.
     notificationsReceived :: !(TQueue NotificationResponse),
-    preparedStatementNames :: Set PreparedStatementName,
+    preparedStatementNames :: !(Set PreparedStatementName),
     transactionStatusBeforeCurrentPipeline :: !TransactionStatus,
     encodingContext :: !EncodingContext
+  }
+
+data PipelineState = PipelineState
+  { pipelineStmts :: ![QueryState],
+    -- | Runs when the ReadyForQuery is received after this pipeline has been sent.
+    onPipelineConsumed :: STM ()
   }
 
 -- ------------------------------------------------------------------

@@ -26,6 +26,9 @@ import Test.Hspec.Hedgehog
 spec :: Spec
 spec = do
   aroundConn $ describe "Pipelining" $ parallel $ do
+    it "empty pipeline (zero queries)" $ \conn -> do
+      runPipeline conn (pure (42 :: Int)) `shouldReturn` 42
+      execute_ conn "SELECT 1"
     it
       "runPipeline with multiple statements"
       runPipelineWithMultipleStatements
