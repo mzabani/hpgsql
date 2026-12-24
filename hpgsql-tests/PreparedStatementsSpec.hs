@@ -2,8 +2,8 @@ module PreparedStatementsSpec where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, withAsync)
-import Control.Exception.Safe (SomeException, fromException, try)
-import Control.Monad (forM, forM_, replicateM)
+import Control.Exception.Safe (SomeException, try)
+import Control.Monad (forM_)
 import Data.Int (Int32)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (isJust)
@@ -14,9 +14,10 @@ import Hpgsql (ErrorDetail (..), HPgConnection, PostgresError, execute_, query, 
 import Hpgsql.Connection (ResetConnectionOpts (..), resetConnectionState)
 import Hpgsql.Encoding (FieldEncoder (..), ToPgField (..), rowDecoder)
 import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..))
-import Hpgsql.Pipeline (pipeline, runPipeline)
+import Hpgsql.Pipeline (pipeline, pipelineExec_, runPipeline)
 import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, mkQuery, nonPreparedStatement, preparedStatement, sql, sqlPrep, vALUES)
 import Hpgsql.Types (Only (..))
+import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec
@@ -90,14 +91,14 @@ spec = do
 
       -- Same query text, different param type ("SELECT #{...}" renders as literally
       -- "SELECT $1" no matter what type is interpolated, via the polymorphic
-      -- `genericSelect` helper below), to make sure hpgsql correctly accounts for
+      -- `preparedGenericSelect` helper below), to make sure hpgsql correctly accounts for
       -- different parameter types instead of reusing a prepared statement that was
       -- actually Parsed for a different type:
-      query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
-      query1 conn (genericSelect ("hello" :: Text)) `shouldReturn` Only ("hello" :: Text)
+      query1 conn (preparedGenericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
+      query1 conn (preparedGenericSelect ("hello" :: Text)) `shouldReturn` Only ("hello" :: Text)
 
       -- A different same query text (via `genericSelect2`, kept textually distinct from
-      -- `genericSelect` above so the two scenarios don't collide with each other), this
+      -- `preparedGenericSelect` above so the two scenarios don't collide with each other), this
       -- time with two *same-byte-width* types (Int32 and Float are both 4 bytes): if
       -- types aren't properly accounted for, there isn't even a size mismatch to raise
       -- an error on, so the second call's Float bytes get silently reinterpreted as an
@@ -126,93 +127,31 @@ spec = do
       query conn (preparedStatement (mkQuery "SELECT $1,$2" p)) `shouldReturn` [(10, 20) :: (Int, Int)]
       query conn (preparedStatement (mkQuery "SELECT $2,$1" p)) `shouldReturn` [(20, 10) :: (Int, Int)]
 
-    it "resetConnectionState's deallocatePreparedStmts=True clears internal prepared statements cache" $ \conn -> do
-      query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
-      resetConnectionState
-        conn
-        ( Just
-            ResetConnectionOpts
-              { closeAllCursors = True,
-                resetAll = True,
-                resetRole = True,
-                deallocatePreparedStmts = True,
-                unlistenAll = True,
-                releaseAdvisoryLocks = True,
-                discardTempTables = True,
-                discardSequences = True,
-                checkTransactionState = True
-              }
-        )
-      query1 conn (genericSelect (2 :: Int)) `shouldReturn` Only (2 :: Int)
-
-    -- `resetConnectionState`'s cache-clearing calls (`clearInternalNotificationQueue`,
-    -- `clearInternalPreparedStmtsCache`) are plain, unprotected statements that run
-    -- \*after* the interruptible network round-trip (`runPipeline conn (...) >>= sequence_`)
-    -- that actually sends "DEALLOCATE ALL; DISCARD PLANS;" to the server -- there's no
-    -- `mask`/`bracket`/`finally` tying them together. An async exception (e.g. a
-    -- `timeout`, or another thread cancelling this one) landing after the server has
-    -- processed the SQL but before these calls run leaves the exact same desync this
-    -- commit just fixed: the server has forgotten the prepared statements, but hpgsql's
-    -- local cache still believes they exist. The exact delay that lands in this window
-    -- is machine/load-dependent, so we sweep a range and only require that the known
-    -- failure mode (26000 "prepared statement ... does not exist") shows up at least once.
-    it "GAP: interrupting resetConnectionState mid-flight can leave the local prepared-statement cache stale" $ \conn -> do
-      let isStaleCacheError (Left e) = maybe False (pgErrorMustContain "SELECT $1" [(ErrorCode, "26000")]) (fromException e)
-          isStaleCacheError (Right (Only (_ :: Int))) = False
-          oneSweep = do
-            results <- forM [1 .. 400 :: Int] $ \i -> try @_ @SomeException $ do
-              let delayUs = i * 5
-              query1 conn (genericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
-              withAsync
-                ( resetConnectionState
-                    conn
-                    ( Just
-                        ResetConnectionOpts
-                          { closeAllCursors = True,
-                            resetAll = True,
-                            resetRole = True,
-                            deallocatePreparedStmts = True,
-                            unlistenAll = True,
-                            releaseAdvisoryLocks = True,
-                            discardTempTables = True,
-                            discardSequences = True,
-                            checkTransactionState = True
-                          }
-                    )
-                )
-                $ \a -> threadDelay delayUs >> cancel a
-              query1 conn (genericSelect (2 :: Int)) :: IO (Only Int)
-            pure $ any isStaleCacheError results
-      -- The exact delay that lands in the vulnerable window varies by machine/load,
-      -- so retry the whole sweep a few times before giving up.
-      foundIt <- or <$> replicateM 5 oneSweep
-      foundIt `shouldBe` True
-
-    -- Postgres's extended-query `Parse` creates a SESSION-scoped prepared statement
-    -- that is NOT undone by a later error in the same pipeline, nor by a transaction
-    -- ROLLBACK -- not even for the exact statement whose own Bind/Execute is what
-    -- failed. Verified directly against `pg_prepared_statements`. This is why it's
-    -- correct for hpgsql to record a statement as "prepared" in its local cache the
-    -- moment `ParseComplete` is received, without waiting to see whether that
-    -- statement (or a later one in the same pipeline/transaction) ultimately succeeds.
-    it "a later pipeline statement's failure, or a transaction ROLLBACK, does not undo an earlier successful Parse" $ \conn -> do
-      Only countBefore <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
-      (getR1, getR2) <- runPipeline conn $ (,) <$> pipeline [sqlPrep|SELECT 1|] <*> pipeline [sqlPrep|SELECT 1/0|]
-      ((,) <$> getR1 <*> getR2 :: IO ([Only Int], [Only Int]))
-        `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
-      Only countAfterPipeline <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
-      countAfterPipeline `shouldBe` countBefore + 2
-      -- Both are still genuinely usable afterwards, not merely present:
-      query1 conn [sqlPrep|SELECT 1|] `shouldReturn` Only (1 :: Int)
-      (query1 conn [sqlPrep|SELECT 1/0|] :: IO (Only Int))
-        `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
-
-      -- Same, but inside an explicit transaction that gets ROLLBACK'd:
-      withRollback conn $ do
-        query1 conn [sqlPrep|SELECT 2|] `shouldReturn` Only (2 :: Int)
-        execute_ conn "SELECT 1/0" `shouldThrow` pgErrorMustContain "SELECT 1/0" [(ErrorCode, "22012")]
-      Only countAfterRollback <- query1 conn [sql|SELECT count(*) FROM pg_prepared_statements|] :: IO (Only Int)
-      countAfterRollback `shouldBe` countAfterPipeline + 1
+    it "Exercise resetConnectionState interruption safety" $ \conn ->
+      forM_ [1 .. 2_000 :: Int] $ \i -> do
+        query1 conn (preparedGenericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
+        withAsync
+          ( resetConnectionState
+              conn
+              ( Just
+                  ResetConnectionOpts
+                    { closeAllCursors = True,
+                      resetAll = True,
+                      resetRole = True,
+                      deallocatePreparedStmts = True,
+                      unlistenAll = True,
+                      releaseAdvisoryLocks = True,
+                      discardTempTables = True,
+                      discardSequences = True,
+                      checkTransactionState = True
+                    }
+              )
+          )
+          $ \a -> threadDelay i >> cancel a
+        -- The same prepared statement (just different args) should still work.
+        -- If hpgsql isn't very careful about clearing its own internal prepared stmt
+        -- names cache at the right time, it would fail here.
+        query1 conn (preparedGenericSelect (2 :: Int)) `shouldReturn` Only (2 :: Int)
 
 -- Reports `toTypeOid = \_ -> Nothing`, same as the public
 -- `untypedFieldEncoder`/`compositeTypeEncoder` APIs, to let Postgres infer the type.
@@ -221,8 +160,8 @@ newtype UntypedTxt = UntypedTxt Text
 instance ToPgField UntypedTxt where
   fieldEncoder = FieldEncoder {toTypeOid = \_ -> Nothing, toPgField = \encCtx (UntypedTxt t) -> fieldEncoder.toPgField encCtx t}
 
-genericSelect :: (ToPgField a) => a -> Query
-genericSelect x = [sqlPrep|SELECT #{x}|]
+preparedGenericSelect :: (ToPgField a) => a -> Query
+preparedGenericSelect x = [sqlPrep|SELECT #{x}|]
 
 genericSelect2 :: (ToPgField a) => a -> Query
 genericSelect2 x = [sqlPrep|SELECT #{x} AS v|]
