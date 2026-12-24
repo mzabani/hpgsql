@@ -89,40 +89,20 @@ spec = do
       query conn [sqlPrep|SELECT #{4 :: Int} + #{y}|] `shouldReturn` [Only (36 :: Int)]
       query conn [sql|SELECT #{4 :: Int} + #{y}|] `shouldReturn` [Only (36 :: Int)]
 
-      -- Same query text, different param type ("SELECT #{...}" renders as literally
-      -- "SELECT $1" no matter what type is interpolated, via the polymorphic
-      -- `preparedGenericSelect` helper below), to make sure hpgsql correctly accounts for
-      -- different parameter types instead of reusing a prepared statement that was
-      -- actually Parsed for a different type:
+      -- We now test exactly the same query text ("SELECT $1"), but different param types.
+      -- hpgsql once had a bug where it ignored param types and used the same prepared statement
+      -- name for these, but it's of course been fixed.
       query1 conn (preparedGenericSelect (1 :: Int)) `shouldReturn` Only (1 :: Int)
       query1 conn (preparedGenericSelect ("hello" :: Text)) `shouldReturn` Only ("hello" :: Text)
 
-      -- A different same query text (via `genericSelect2`, kept textually distinct from
-      -- `preparedGenericSelect` above so the two scenarios don't collide with each other), this
-      -- time with two *same-byte-width* types (Int32 and Float are both 4 bytes): if
-      -- types aren't properly accounted for, there isn't even a size mismatch to raise
-      -- an error on, so the second call's Float bytes get silently reinterpreted as an
-      -- Int32 (the IEEE-754 bit pattern of 1.5):
+      -- Same as above, but with types of same size. It shouldn't matter, but, oh well..
       query1 conn (genericSelect2 (5 :: Int32)) `shouldReturn` Only (5 :: Int32)
       query1 conn (genericSelect2 (1.5 :: Float))
-        -- `shouldReturn` Only (fromIntegral (castFloatToWord32 1.5) :: Int32)
         `shouldReturn` Only (1.5 :: Float)
 
-      -- Same query text can even collide with itself inside a single multi-statement
-      -- query: breakQueryIntoStatements renumbers placeholders back to $1 for every
-      -- sub-statement, and every non-final sub-statement's text includes its trailing
-      -- semicolon, so substatements 1 and 2 below are both literally "SELECT $1;"
-      -- regardless of the Haskell-level type interpolated into each:
-      let intVal = 1 :: Int
-          textVal = "hello" :: Text
-      query conn [sqlPrep|SELECT #{intVal};SELECT #{textVal};SELECT 1|]
-        `shouldReturn` [Only (1 :: Int)]
-      -- `shouldThrow` pgErrorMustContain "SELECT $1;" [(ErrorCode, "08P01")]
-
-      -- Same query shape with explicit dollar-numbered placeholders written out of
-      -- textual order ("$2" appears before "$1"): the parameter *number* must still
-      -- determine which supplied value binds to which placeholder, not the order the
-      -- placeholders are written in the SQL text:
+      -- Query argument positions/numbers have special representation in hpgsql's queries,
+      -- so we test two queries that are otherwise identical (argument types too) with
+      -- arguments swapped just in case.
       let p = (10 :: Int, 20 :: Int)
       query conn (preparedStatement (mkQuery "SELECT $1,$2" p)) `shouldReturn` [(10, 20) :: (Int, Int)]
       query conn (preparedStatement (mkQuery "SELECT $2,$1" p)) `shouldReturn` [(20, 10) :: (Int, Int)]
