@@ -1,3 +1,8 @@
+## v0.6.0
+
+- Fixes a bug where different prepared statements with the exact same query text but differently typed query arguments resolved to the same prepared statement.
+- Made `resetConnectionState`'s semantics a bit different: it waits for existing queries to finish like most other functions, and is also now interruption-safe.
+
 ## v0.5.0
 
 ### Breaking changes warning

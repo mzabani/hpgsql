@@ -1,14 +1,12 @@
 module PinnedByteArraySpec where
 
-import Control.Monad (when)
-import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.List as List
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
-import Hedgehog (Gen, PropertyT, annotateShow, (===))
+import Hedgehog (Gen, PropertyT, (===))
 import qualified Hedgehog as Gen
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Gen
@@ -16,7 +14,6 @@ import Hpgsql.Internal.PinnedByteArray (PinnedByteArray)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Test.Hspec
 import Test.Hspec.Hedgehog (hedgehog)
-import TestUtils (genJsonValue)
 
 spec :: Spec
 spec = parallel $ do

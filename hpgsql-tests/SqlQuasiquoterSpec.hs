@@ -4,7 +4,6 @@ import Control.DeepSeq (force)
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit)
 import Data.Functor.Contravariant (contramap)
 import Data.Int (Int32)
@@ -20,9 +19,8 @@ import Hedgehog (Gen, PropertyT, annotateShow, forAll, (===))
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Hpgsql.Builder (BinaryField (..))
-import Hpgsql.Encoding (FieldEncoder (..), FromPgField, LowerCasedPgEnum (..), RowEncoder (..), ToPgField (..), ToPgRow (..), compositeTypeEncoder, typeFieldEncoder, typeOidWithName)
+import Hpgsql.Encoding (FieldEncoder (..), LowerCasedPgEnum (..), RowEncoder (..), ToPgField (..), ToPgRow (..), compositeTypeEncoder, typeFieldEncoder, typeOidWithName)
 import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..), queryToByteString)
-import Hpgsql.ParsingInternal (ParsingOpts (..), parseSql)
 import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, mkQuery, sql, vALUES)
 import Hpgsql.TypeInfo (EncodingContext (..), Oid, builtinPgTypesMap)
 import Hpgsql.Types (Only (..))

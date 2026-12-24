@@ -1,23 +1,18 @@
 module EncodingDecodingSpec where
 
-import Control.Applicative ((<|>))
-import Control.Monad (join, void, when)
+import Control.Monad (join, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.Aeson as Aeson
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Builder as BSBuilder
-import qualified Data.ByteString.Builder.Extra as BSBuilder
 import qualified Data.ByteString.Lazy as LBS
-import Data.CaseInsensitive (CI)
 import qualified Data.CaseInsensitive as CI
 import Data.Char (chr)
 import Data.Functor ((<&>))
 import Data.Functor.Contravariant (contramap)
-import Data.Int (Int16, Int32, Int64, Int8)
+import Data.Int (Int16, Int32, Int64)
 import qualified Data.List as List
-import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isNothing)
 import Data.Ratio ((%))
 import Data.Scientific (Scientific, scientific)
 import Data.String (fromString)
@@ -25,14 +20,12 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as LT
-import Data.Time (Day, DiffTime, LocalTime (..), NominalDiffTime, TimeOfDay, UTCTime (..), ZonedTime (..), fromGregorian, picosecondsToDiffTime, secondsToDiffTime, timeOfDayToTime, timeToTimeOfDay)
+import Data.Time (Day, DiffTime, LocalTime (..), NominalDiffTime, UTCTime (..), ZonedTime (..), fromGregorian, picosecondsToDiffTime, secondsToDiffTime, timeToTimeOfDay)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Data.Time.LocalTime (CalendarDiffTime (..), zonedTimeToUTC)
-import Data.UUID.Types (UUID)
 import qualified Data.UUID.Types as UUID
 import Data.Vector (Vector)
 import qualified Data.Vector as Vector
-import Data.Word (Word16, Word32, Word8)
 import DbUtils
   ( aroundConn,
     irrecoverableErrorWithMsg,
@@ -40,7 +33,6 @@ import DbUtils
     testConnInfo,
     withRollback,
   )
-import Debug.Trace
 import GHC.Float (float2Double)
 import GHC.Generics (Generic)
 import Hedgehog (PropertyT, annotateShow, (===))
@@ -48,12 +40,9 @@ import qualified Hedgehog as Gen
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Gen
 import Hpgsql
-import Hpgsql.Builder
-import qualified Hpgsql.Builder as Builder
-import Hpgsql.Connection (ConnectOpts (..), connect, connectOpts, defaultConnectOpts, refreshTypeInfoCache, withConnectionOpts)
-import Hpgsql.Encoding (EncodingContext (..), FieldDecoder (..), FieldEncoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, RowEncoder (..), ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, failField, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
-import qualified Hpgsql.Internal.PinnedByteArray as PBA
-import Hpgsql.Pipeline (pipeline, pipeline1, pipeline1With, pipelineSWithFI, pipelineWith, pipelineWithFI, runPipeline)
+import Hpgsql.Connection (ConnectOpts (..), defaultConnectOpts, refreshTypeInfoCache, withConnectionOpts)
+import Hpgsql.Encoding (FieldDecoder (..), FieldInfo (..), FromPgField (..), FromPgRow (..), LowerCasedPgEnum (..), RowDecoder, ToPgField (..), ToPgRow (..), arrayField, compositeTypeDecoder, compositeTypeEncoder, failField, nullableField, rawBytesFieldDecoder, singleField, typeFieldDecoder, typeFieldEncoder, typeMustBeNamed, typeOidWithName)
+import Hpgsql.Pipeline (pipeline1With, pipelineWith, pipelineWithFI, runPipeline)
 import Hpgsql.Query (escapeIdentifier, mkQuery, sql, vALUES)
 import Hpgsql.Time (Unbounded (..))
 import Hpgsql.TypeInfo (Oid (..), boolOid, dateOid, int4Oid, textOid)

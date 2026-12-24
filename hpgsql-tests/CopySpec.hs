@@ -18,7 +18,6 @@ import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Gen
 import Hpgsql
 import Hpgsql.Copy (copyFrom, copyStart, putCopyData, putCopyError, withCopy_)
-import Hpgsql.Query (sql)
 import Hpgsql.Transaction (TransactionStatus (..), transactionStatus)
 import System.Timeout (timeout)
 import Test.Hspec

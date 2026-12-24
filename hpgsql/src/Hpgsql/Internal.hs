@@ -117,7 +117,7 @@ import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Concurrent.STM (STM, TVar)
 import qualified Control.Concurrent.STM as STM
 import Control.Exception.Safe (Exception (..), MonadThrow, SomeException, bracket, bracketOnError, finally, handleJust, mask, mask_, onException, throw, toException, tryJust)
-import Control.Monad (forM, forM_, join, unless, void, when)
+import Control.Monad (foldM, forM, forM_, join, unless, void, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Data (Proxy (..))
@@ -128,7 +128,8 @@ import qualified Data.List as List
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -138,16 +139,16 @@ import Data.Time (DiffTime, diffTimeToPicoseconds, secondsToDiffTime)
 import GHC.Conc (ThreadStatus (..), threadStatus)
 import Hpgsql.Base
 import qualified Hpgsql.Builder as Builder
-import Hpgsql.Encoding.Internal (FieldInfo (..), FromPgRow (..), RowDecoder (..), RowEncoder (..), ToPgRow (..))
+import Hpgsql.Encoding.Internal (FieldInfo (FieldInfo), FromPgRow (..), RowDecoder (..), RowEncoder (..), ToPgRow (..))
 import Hpgsql.Encoding.RowDecoderMonadic (ConversionState (..), RowDecoderMonadic (..))
-import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PostgresError (..), Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
+import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PipelineState (..), PostgresError (..), PreparedStatementName, Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
 import Hpgsql.Internal.PinnedByteArray (LazyPinnedByteArray, takePgMessageIdentAndLen)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Hpgsql.Locking (getMyWeakThreadId, withMutex)
 import Hpgsql.Msgs (AuthenticationMethod (..), AuthenticationResponse (..), BackendKeyData (..), Bind (..), CancelRequest (..), CopyData (..), CopyDone (..), Describe (..), Execute (..), FromPgMessage (..), NoticeResponse (..), ParameterStatus (..), Parse (..), PasswordMessage (..), PgMsgParser (..), SASLInitialResponse (..), SASLResponse (..), StartupMessage (..), Sync (..), Terminate (..), ToPgMessage (..), parsePgMessage)
 import qualified Hpgsql.Msgs as Msgs
 import Hpgsql.Networking (RecvResult (..), SendResult (..), recvNonBlocking, sendNonBlocking, socketWaitRead, socketWaitWrite)
-import Hpgsql.Query (breakQueryIntoStatements)
+import Hpgsql.Query (breakQueryIntoStatements, mkQuery)
 import qualified Hpgsql.ScramSHA256 as ScramSHA256
 import qualified Hpgsql.SimpleParser as Parser
 import Hpgsql.TypeInfo (ArrayTypeDetails (..), DomainTypeDetails (..), TypeDetails (..), TypeInfo (..), buildTypeInfoCache, builtinPgTypesMap)
@@ -167,7 +168,7 @@ import System.Timeout (timeout)
 -- | Returns a Left with the current pipeline if connection is not ready for a new pipeline, a Right
 -- with the current transaction status otherwise.
 connectionReadyForNewPipeline :: InternalConnectionState -> Either (NonEmpty QueryState) TransactionStatus
-connectionReadyForNewPipeline (currentPipeline -> pip) =
+connectionReadyForNewPipeline (pipelineStmts . currentPipeline -> pip) =
   -- You can tell there are two ways to represent no active pipeline, aka being ready
   -- to send a new query: and empty pipeline and a pipeline with a ReadyForQuery received.
   -- This might seem silly, but it really helps resuming interrupted execution from a point
@@ -253,20 +254,21 @@ internalConnectOrCancel connectOrCancel connOpts originalConnStr@ConnectionStrin
       recvBuffer <- newIORef PBA.emptyLazyPBA
       sendBuffer <- newMVar mempty
       socketMutex <- mkMutex
-      encodingContext <- newMVar (EncodingContext builtinPgTypesMap)
+      let encodingContext = EncodingContext builtinPgTypesMap
       connParams <- newMVar mempty
       notifQueue <- STM.newTQueueIO
       currentConnectionState <-
         STM.newTVarIO $
           InternalConnectionState
-            { totalQueriesSent = 0,
-              currentPipeline = [],
+            { nextQueryId = 0,
+              currentPipeline = PipelineState [] (pure ()),
               notificationsReceived = notifQueue,
               mustIssueRollbackBeforeNextCommand = False,
               preparedStatementNames = mempty,
-              transactionStatusBeforeCurrentPipeline = TransIdle
+              transactionStatusBeforeCurrentPipeline = TransIdle,
+              encodingContext
             }
-      let hpgConnPartialDoNotReturn = HPgConnection sock socketIsClosed recvBuffer sendBuffer socketMutex originalConnStr addrInfo encodingContext connParams currentConnectionState 0 "" connOpts
+      let hpgConnPartialDoNotReturn = HPgConnection sock socketIsClosed recvBuffer sendBuffer socketMutex originalConnStr addrInfo connParams currentConnectionState 0 "" connOpts
       case connectOrCancel of
         CancelNotConnect cancelRequest _ -> do
           nonAtomicSendMsg hpgConnPartialDoNotReturn cancelRequest
@@ -399,7 +401,9 @@ refreshTypeInfoCache conn =
     fillTypeInfoCache queryResultsIO = do
       queryResults <- queryResultsIO
       let customTypes = buildTypeInfoCache $ map (\(oid, typname, typarray, typelem, typcategory, typtype, typbasetype) -> TypeInfo oid typname (if typarray == 0 then Nothing else Just typarray) (toTypeDetails typelem typcategory typtype typbasetype)) queryResults
-      modifyMVar_ conn.encodingContext $ \_ -> pure $ EncodingContext $ customTypes <> builtinPgTypesMap
+      STM.atomically $ do
+        st <- STM.readTVar conn.internalConnectionState
+        STM.writeTVar conn.internalConnectionState $ st {encodingContext = EncodingContext $ customTypes <> builtinPgTypesMap}
     toTypeDetails typelem typcategory typtype typbasetype = case (typcategory, typtype) of
       ('A', _) -> ArrayType (ArrayTypeDetails typelem)
       (_, 'c') -> CompositeType
@@ -413,7 +417,9 @@ refreshTypeInfoCache conn =
 -- | Useful to reset the connection's internal typeInfo cache
 -- to the builtin postgres types.
 resetTypeInfoCache :: HPgConnection -> IO ()
-resetTypeInfoCache conn = modifyMVar_ conn.encodingContext $ \_ -> pure $ EncodingContext builtinPgTypesMap
+resetTypeInfoCache conn = STM.atomically $ do
+  st <- STM.readTVar conn.internalConnectionState
+  STM.writeTVar conn.internalConnectionState $ st {encodingContext = EncodingContext builtinPgTypesMap}
 
 -- | See https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-ASYNC for a list
 -- of parameters that this is capable of querying.
@@ -433,33 +439,50 @@ resetConnectionState ::
   Maybe ResetConnectionOpts ->
   IO ()
 resetConnectionState conn@HPgConnection {internalConnectionState} mCleanOpts = do
-  STM.atomically $ do
-    st <- STM.readTVar internalConnectionState
-    when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError "There are still active queries in progress. Make sure to close this connection with `closeForcefully` or consume all existing queries' results"
-  when (checkTransactionState cleanOpts) $ do
-    txnStatus <- transactionStatus conn
-    unless (txnStatus == TransIdle) $ throwIrrecoverableError $ "The connection's transaction was left in an invalid state: " <> Text.pack (show txnStatus) <> ". Make sure to close this connection with `closeForcefully`"
-  -- What if there are notifications in the socket buffer? It seems reasonable to assume that when
-  -- running "UNLISTEN *" those would be received, so this might be fine as long as we
-  -- clear the internal queue _after_ "UNLISTEN *".
-  do
-    let qs =
-          (if cleanOpts.unlistenAll then ["UNLISTEN *"] else [])
-            ++ (if cleanOpts.closeAllCursors then ["CLOSE ALL"] else [])
-            ++ (if cleanOpts.resetAll then ["RESET ALL"] else [])
-            ++ (if cleanOpts.resetRole then ["SET SESSION AUTHORIZATION DEFAULT"] else [])
-            ++ (if cleanOpts.deallocatePreparedStmts then ["DEALLOCATE ALL; DISCARD PLANS;"] else [])
-            ++ (if cleanOpts.releaseAdvisoryLocks then ["SELECT pg_advisory_unlock_all()"] else [])
-            ++ (if cleanOpts.discardTempTables then ["DISCARD TEMP"] else [])
-            ++ (if cleanOpts.discardSequences then ["DISCARD SEQUENCES"] else [])
-    runPipeline conn (traverse pipelineExec_ qs) >>= sequence_
-  when (unlistenAll cleanOpts) clearInternalNotificationQueue
+  let deallocateStmt :: ByteString = "DEALLOCATE ALL"
+      stmts =
+        -- What if there are notifications in the socket buffer? It seems reasonable to assume that when
+        -- running "UNLISTEN *" those would be received, so this might be fine as long as we
+        -- clear the internal queue _after_ "UNLISTEN *".
+        (if cleanOpts.unlistenAll then ["UNLISTEN *"] else [])
+          ++ (if cleanOpts.closeAllCursors then ["CLOSE ALL"] else [])
+          ++ (if cleanOpts.resetAll then ["RESET ALL"] else [])
+          ++ (if cleanOpts.resetRole then ["SET SESSION AUTHORIZATION DEFAULT"] else [])
+          -- `DEALLOCATE ALL` is not transactional, so even if later statements in the pipeline fail,
+          -- postgress will have deallocated prepared statements if this succeeds on its own.
+          -- This is actually reasonable because prepared statements semantics are meant for sessions, not
+          -- transactions. See https://www.postgresql.org/message-id/flat/20040623161636.GA38671%40xs4all.nl
+          ++ (if cleanOpts.deallocatePreparedStmts then [mkQuery deallocateStmt ()] else [])
+          ++ (if cleanOpts.deallocatePreparedStmts then ["DISCARD PLANS"] else [])
+          ++ (if cleanOpts.releaseAdvisoryLocks then ["SELECT pg_advisory_unlock_all()"] else [])
+          ++ (if cleanOpts.discardTempTables then ["DISCARD TEMP"] else [])
+          ++ (if cleanOpts.discardSequences then ["DISCARD SEQUENCES"] else [])
+      statementSucceeded :: QueryState -> Bool
+      statementSucceeded qs = case qs.responseMsgsState of
+        CommandCompleteReceived {} -> True
+        ReadyForQueryReceived (Right (_cmdComplete :: CommandComplete)) _rq -> True
+        _ -> False
+      clearInternalState = do
+        st <- STM.readTVar internalConnectionState
+        -- Remember that if `DEALLOCATE ALL` succeeds, prepared statements have been deallocated
+        -- even if the rest of the pipeline fails.
+        when (any (\qs -> qs.queryText == deallocateStmt && statementSucceeded qs) st.currentPipeline.pipelineStmts) clearInternalPreparedStmtsCache
+        when
+          (cleanOpts.unlistenAll && all statementSucceeded st.currentPipeline.pipelineStmts)
+          clearInternalNotificationQueue
+  runPipelineInternal conn (traverse pipelineExec_ stmts) SendPipelineHooks {afterPipelineReadyForNewQuery = assertNoOpenTransaction, onMsgsSentTxn = pure (), onPipelineConsumedTxn = clearInternalState} >>= sequence_
   where
     cleanOpts = fromMaybe ResetConnectionOpts {closeAllCursors = True, resetAll = True, resetRole = True, deallocatePreparedStmts = False, unlistenAll = True, releaseAdvisoryLocks = True, discardTempTables = True, discardSequences = True, checkTransactionState = True} mCleanOpts
-    clearInternalNotificationQueue = STM.atomically $ do
+    assertNoOpenTransaction = when cleanOpts.checkTransactionState $ do
+      txnStatus <- snd <$> fullTransactionStatus internalConnectionState
+      unless (txnStatus == TransIdle) $ throwIrrecoverableError $ "The connection's transaction was left in an invalid state: " <> Text.pack (show txnStatus) <> ". Make sure to close this connection with `closeForcefully`"
+    clearInternalNotificationQueue = do
       st <- STM.readTVar internalConnectionState
       emptyQueue <- STM.newTQueue
       STM.writeTVar internalConnectionState $ st {notificationsReceived = emptyQueue}
+    clearInternalPreparedStmtsCache = do
+      st <- STM.readTVar internalConnectionState
+      STM.writeTVar internalConnectionState $ st {preparedStatementNames = mempty}
 
 -- | Closes the connection with postgres. Do not use this in exception handlers; use `closeForcefully`
 -- instead.
@@ -632,14 +655,14 @@ sendCancellationRequest :: HPgConnection -> IO ()
 sendCancellationRequest conn = do
   copyState <-
     STM.atomically $
-      STM.readTVar (internalConnectionState conn) >>= \st -> pure $ case currentPipeline st of
+      STM.readTVar (internalConnectionState conn) >>= \st -> pure $ case st.currentPipeline.pipelineStmts of
         [QueryState {queryProtocol = CopyQuery copyState}] -> Just copyState
         _ -> Nothing
   let markCopyFailSent = do
         let sttv = internalConnectionState conn
         st <- STM.readTVar sttv
-        case currentPipeline st of
-          [qs@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = [qs {queryProtocol = CopyQuery CopyFailAndSyncSent}]}
+        case st.currentPipeline.pipelineStmts of
+          [qs@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = PipelineState [qs {queryProtocol = CopyQuery CopyFailAndSyncSent}] st.currentPipeline.onPipelineConsumed}
           _ -> throwIrrecoverableError "Impossible: when marking CopyFail state was invalid"
   case copyState of
     Just StillCopying ->
@@ -659,7 +682,7 @@ sendCancellationRequest conn = do
 
 isLastInPipeline :: HPgConnection -> QueryId -> IO Bool
 isLastInPipeline conn qryId = STM.atomically $ updateConnStateTxn conn $ \sttv -> do
-  InternalConnectionState {currentPipeline = queries} <- STM.readTVar sttv
+  InternalConnectionState {currentPipeline = PipelineState {pipelineStmts = queries}} <- STM.readTVar sttv
   pure $ case lastMaybe queries of
     Nothing -> False
     Just q -> queryIdentifier q == qryId
@@ -791,12 +814,17 @@ receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId = do
       firstPendingQry <- getQueryStateIfSafeToReceiveMsg qryId thisThreadId sttv
       (newState, newPrepStmtNames) <- case (respMsg, firstPendingQry.responseMsgsState) of
         (RespParseComplete msg, NoMsgsReceived) ->
-          -- Add the parsed statement name to internal state if there is one
-          pure (ParseCompleteReceived msg, maybe st.preparedStatementNames (`Set.insert` st.preparedStatementNames) firstPendingQry.queryPrepStmtName)
+          -- Add the parsed statement name to internal state if there is one.
+          -- Even if this statement fails or if a future statement in the pipeline or
+          -- transaction fails, this prepared statement remains cached by us because
+          -- it remains cached by postgres.
+          let newPrepStmtCache :: Set PreparedStatementName = maybe st.preparedStatementNames (`Set.insert` st.preparedStatementNames) firstPendingQry.queryPrepStmtName
+           in pure (ParseCompleteReceived msg, newPrepStmtCache)
         (RespBindComplete msg, ParseCompleteReceived _) -> pure (BindCompleteReceived msg, st.preparedStatementNames)
         (RespBindComplete msg, NoMsgsReceived) -> do
           -- This transition should only happen for already-prepared statements.
-          when (isNothing firstPendingQry.queryPrepStmtName) $ throwIrrecoverableErrorWithStatement firstPendingQry.queryText "Bug in Hpgsql. Received a BindComplete without a ParseComplete but SQL statement wasn't prepared"
+          let isPrepared = isJust firstPendingQry.queryPrepStmtName
+          unless isPrepared $ throwIrrecoverableErrorWithStatement firstPendingQry.queryText "Bug in Hpgsql. Received a BindComplete without a ParseComplete but SQL statement wasn't prepared"
           pure (BindCompleteReceived msg, st.preparedStatementNames)
         (RespNoData msg, BindCompleteReceived _) -> pure (RowDescriptionOrNoDataOrCopyInResponseReceived $ Left3 msg, st.preparedStatementNames)
         (RespRowDescription msg, BindCompleteReceived _) -> pure (RowDescriptionOrNoDataOrCopyInResponseReceived $ Middle3 msg, st.preparedStatementNames)
@@ -807,27 +835,39 @@ receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId = do
         (RespReadyForQuery rq, ErrorResponseReceived _ err) -> pure (ReadyForQueryReceived (Left err) rq, st.preparedStatementNames)
         (RespReadyForQuery rq, CommandCompleteReceived _ cmd) -> pure (ReadyForQueryReceived (Right cmd) rq, st.preparedStatementNames)
         (_, before) -> throwIrrecoverableErrorWithStatement firstPendingQry.queryText $ "Bug in Hpgsql. Response messages in invalid order. Had " <> Text.pack (show before) <> " and received " <> Text.pack (show respMsg)
-      let allQueries = currentPipeline st
-      STM.writeTVar sttv $
-        st
-          { currentPipeline =
-              -- We could set the pipeline to an empty list when receiving a ReadyForQuery,
-              -- and that would be one fewer state to handle, but it disassociates a QueryId
-              -- from ReadyForQuery and makes it impossible to resume interruption of `consumeResults`
-              -- for a query that has finished executing, leading to bugs if query result
-              -- consumption is interrupted in just the right place.
-              map
-                ( \qs ->
-                    if queryIdentifier qs == qryId
-                      then
-                        qs
-                          { responseMsgsState = newState
-                          }
-                      else qs
-                )
-                allQueries,
-            preparedStatementNames = newPrepStmtNames
-          }
+      let allQueries = st.currentPipeline.pipelineStmts
+          newInternalState =
+            st
+              { currentPipeline =
+                  PipelineState
+                    { -- We could set the pipeline to an empty list when receiving a ReadyForQuery,
+                      -- and that would be one fewer state to handle, but it disassociates a QueryId
+                      -- from ReadyForQuery and makes it impossible to resume interruption of `consumeResults`
+                      -- for a query that has finished executing, leading to bugs if query result
+                      -- consumption is interrupted in just the right place.
+                      pipelineStmts =
+                        map
+                          ( \qs ->
+                              if queryIdentifier qs == qryId
+                                then
+                                  qs
+                                    { responseMsgsState = newState
+                                    }
+                                else qs
+                          )
+                          allQueries,
+                      onPipelineConsumed = st.currentPipeline.onPipelineConsumed
+                    },
+                preparedStatementNames = newPrepStmtNames
+              }
+      STM.writeTVar sttv newInternalState
+      case newState of
+        ReadyForQueryReceived _msg _rq -> do
+          -- Reset `onPipelineConsumed` when we run it so we are certain it runs exactly once
+          st.currentPipeline.onPipelineConsumed
+          stateAfter <- STM.readTVar sttv
+          STM.writeTVar sttv $ stateAfter {currentPipeline = newInternalState.currentPipeline {onPipelineConsumed = pure ()}}
+        _ -> pure ()
       pure (Just respMsg, newState)
 
 -- | Given a `QueryId` and this thread's `WeakThreadId`, returns the Query Id's `QueryState`
@@ -839,7 +879,7 @@ receiveOutstandingResponseMsgsAtomically thisThreadId conn qryId = do
 getQueryStateIfSafeToReceiveMsg :: QueryId -> WeakThreadId -> TVar InternalConnectionState -> STM QueryState
 getQueryStateIfSafeToReceiveMsg qryId thisThreadId sttv = do
   st <- STM.readTVar sttv
-  case currentPipeline st of
+  case st.currentPipeline.pipelineStmts of
     [] -> throwIrrecoverableError $ "QueryId " <> Text.pack (show qryId) <> " does not exist because the pipeline is empty. This is most likely a bug in Hpgsql, but just in case, are you trying to consume a pipeline that no longer exists?"
     queries
       | all ((> qryId) . queryIdentifier) queries -> throwIrrecoverableError $ "Trying to receive outstanding messages for a pipeline that has already been fully consumed. Information about this pipeline no longer available in internal state.: " <> Text.pack (show (qryId, queries))
@@ -970,7 +1010,7 @@ throwIrrecoverableErrorWithStatement stmtText errMsg = throw $ IrrecoverableHpgs
 lookupQueryText :: HPgConnection -> QueryId -> IO ByteString
 lookupQueryText conn qryId = STM.atomically $ do
   st <- STM.readTVar (internalConnectionState conn)
-  pure $ maybe "" queryText $ List.find ((== qryId) . queryIdentifier) (currentPipeline st)
+  pure $ maybe "" queryText $ List.find ((== qryId) . queryIdentifier) st.currentPipeline.pipelineStmts
 
 -- | Executes a SQL statement (that may or may not be row-returning) and
 -- returns the count of affected rows of the given query.
@@ -1035,51 +1075,63 @@ querySWithFI rparser conn qry = join $ runPipeline conn $ pipelineSWithFI rparse
 querySMWith :: RowDecoderMonadic a -> HPgConnection -> Query -> IO (Stream (Of a) IO ())
 querySMWith rparser conn qry = join $ runPipeline conn $ pipelineSMWith rparser qry
 
+data SendPipelineHooks = SendPipelineHooks
+  { -- | Runs once the control-msgs lock is acquired and any existing pipelines drained completely
+    afterPipelineReadyForNewQuery :: STM (),
+    -- | Runs when the protocol messages are sent to the socket
+    onMsgsSentTxn :: STM (),
+    -- | Runs when the pipeline being sent is fully consumed (when ReadyForQuery arrives)
+    onPipelineConsumedTxn :: STM ()
+  }
+
 -- | Sends any number of queries to the backend atomically, or throws an irrecoverable exception
 -- if it can't do that. Then runs the continuation.
 -- DO NOT CALL THIS FUNCTION WHILE HOLDING THE CONTROL-MSGS-LOCK, because it needs to wait/block
 -- until the pipeline is ready, which won't happen if we're holding the control-msgs-lock.
-sendPipeline :: HPgConnection -> NonEmpty (ByteString, QueryProtocol, Maybe String) -> (InternalConnectionState -> EncodingContext -> [SomeMessage]) -> STM () -> (NonEmpty QueryId -> IO a) -> IO a
-sendPipeline conn queriesBeingSent allMsgs onMsgsSentTxn continuation = do
+sendPipeline ::
+  HPgConnection ->
+  -- | Once `sendPipeline` has the control-msgs lock acquired, it's time to compute things that depend
+  -- on the `InternalConnectionState` and `EncodingContext`. Hence this function, called for every
+  -- statement to be sent. The ability to fail through a `Left` value exists because
+  -- it's reasonable to abort in case the TypeInfo cache does not have enough information in some cases, e.g.
+  -- to build prepared statement names, which needs type OIDs for every type argument.
+  (InternalConnectionState -> Either (ByteString, String) ([(ByteString, QueryProtocol, Maybe PreparedStatementName)], [SomeMessage])) ->
+  SendPipelineHooks ->
+  IO [QueryId]
+sendPipeline conn mkQueryStateAndMsgs SendPipelineHooks {afterPipelineReadyForNewQuery, onMsgsSentTxn, onPipelineConsumedTxn} = do
   thisWeakThreadId <- getMyWeakThreadId
-  qryIds <- waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline queriesBeingSent) $ \(nextId, lastId) -> do
-    -- If this thread is interrupted now, it is ok: only `totalQueriesSent` was bumped, but `currentPipeline`
+  waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
+    STM.atomically afterPipelineReadyForNewQuery
+    -- Note [Only modify nextQueryId]
+    -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    -- If this thread is interrupted now, it is ok: only `nextQueryId` was bumped, but `currentPipeline`
     -- is still empty (it will be modified once we send all control messages to postgres).
-    -- This is Note [Only modify totalQueriesSent]
-    let newPipelineList = zipWith (\queryIdentifier (queryText, queryProtocol, queryPrepStmtName) -> QueryState {queryIdentifier, queryText, queryOwner = thisWeakThreadId, queryProtocol, queryPrepStmtName, responseMsgsState = NoMsgsReceived}) [nextId .. lastId] (NE.toList queriesBeingSent)
-    case NE.nonEmpty newPipelineList of
-      Nothing -> throwIrrecoverableError "Bug in Hpgsql: empty newPipeline to be sent"
-      Just newPipeline -> do
-        -- The encodingContext could live within internalConnectionState or be a TVar. It gets read
-        -- from and update very infrequently, so no big reason for it to be its own MVar.
-        -- Although, in the end, it probably doesn't matter much
-        sttv <- STM.atomically $ STM.readTVar conn.internalConnectionState
-        encCtx <- readMVar conn.encodingContext
-        atomicallySendControlMsgs_
-          conn
-          ( allMsgs sttv encCtx,
-            do
-              st <- STM.readTVar (internalConnectionState conn)
-              (_, txnStatusRightBeforeSendingPipeline) <- fullTransactionStatus (internalConnectionState conn)
-              STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = NE.toList newPipeline, transactionStatusBeforeCurrentPipeline = txnStatusRightBeforeSendingPipeline}
-              onMsgsSentTxn -- Caller-supplied
-          )
-        debugPrint $ "+++ Sent QueryIds " ++ show [nextId .. lastId]
-        pure $ fmap queryIdentifier newPipeline
-  continuation qryIds
+    atomicallySendControlMsgs_
+      conn
+      ( allMsgs,
+        do
+          st <- STM.readTVar (internalConnectionState conn)
+          (_, txnStatusRightBeforeSendingPipeline) <- fullTransactionStatus (internalConnectionState conn)
+          STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = PipelineState newPipeline onPipelineConsumedTxn, transactionStatusBeforeCurrentPipeline = txnStatusRightBeforeSendingPipeline}
+          onMsgsSentTxn -- Caller-supplied
+      )
+    debugPrint $ "+++ Sent pipeline with " ++ show (length newPipeline) ++ " statements"
+    pure $ fmap queryIdentifier newPipeline
   where
-    getUniqueQueryStatesForNewPipeline :: NonEmpty (ByteString, QueryProtocol, Maybe String) -> STM (QueryId, QueryId)
-    getUniqueQueryStatesForNewPipeline (fmap (\(_, proto, _) -> proto) -> qryprotos) = do
-      let sttv = internalConnectionState conn
-      st <- STM.readTVar sttv
-      when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError "Bug in Hpgsql: the connection should be ready for a new pipeline due to loopUntilNoPipeline"
+    getUniqueQueryStatesForNewPipeline :: WeakThreadId -> STM ([QueryState], [SomeMessage])
+    getUniqueQueryStatesForNewPipeline thisWeakThreadId = do
+      st <- STM.readTVar conn.internalConnectionState
       -- Reserve N ids
-      let nextId = QueryId $ totalQueriesSent st
-          lastId = nextId + fromIntegral (length qryprotos) - 1
-      -- We only modify `totalQueriesSent` in our internal state in this STM transaction.
-      -- Check why in Note [Only modify totalQueriesSent]
-      STM.writeTVar sttv (st {totalQueriesSent = totalQueriesSent st + fromIntegral (length qryprotos)})
-      pure (nextId, lastId)
+      let nextId = QueryId st.nextQueryId
+          mkQueryState queryIdentifier (queryText, queryProtocol, queryPrepStmtName) = QueryState {queryIdentifier, queryText, queryProtocol, queryPrepStmtName, queryOwner = thisWeakThreadId, responseMsgsState = NoMsgsReceived}
+      (newPipeline, allMsgs) <- case mkQueryStateAndMsgs st of
+        Left (problematicQuery, err) -> throwIrrecoverableErrorWithStatement problematicQuery (Text.pack err)
+        Right (allStmts, allMsgs) -> pure (zipWith mkQueryState [nextId ..] allStmts, allMsgs)
+      -- We only modify `nextQueryId` in our internal state in this STM transaction.
+      -- Check why in Note [Only modify nextQueryId]
+      let numQueries = length newPipeline
+      STM.writeTVar conn.internalConnectionState (st {nextQueryId = st.nextQueryId + fromIntegral numQueries})
+      pure (newPipeline, allMsgs)
 
 -- | Checks there is no active pipeline and runs the supplied function with the control-msg lock when there
 -- isn't one. If there is an active pipeline, waits until it's done executing (and cancels-drains it if it
@@ -1099,7 +1151,7 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
         pure
           ( txnStatusBeforePipeline,
             st.mustIssueRollbackBeforeNextCommand,
-            case st.currentPipeline of
+            case st.currentPipeline.pipelineStmts of
               [QueryState {queryProtocol = CopyQuery _, queryText}] -> Just queryText
               _ -> Nothing
           )
@@ -1107,7 +1159,7 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
     (const $ pure ())
     $ \(txnStatusBeforePipeline, mustIssueRollback, isCopyCommand) -> do
       whenJust isCopyCommand $ \copyCmd ->
-        when (not (null queriesToDrain) && txnStatusBeforePipeline == TransInTrans) $ throwIrrecoverableErrorWithStatement copyCmd "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics preserving action possible."
+        when (not (null queriesToDrain) && txnStatusBeforePipeline == TransInTrans) $ throwIrrecoverableErrorWithStatement copyCmd "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics-preserving action possible."
       -- We don't want to send cancellation requests if we're in an explicit transaction
       -- because that would put the transaction in TransInError, which is not semantics-preserving
       -- (so in that case we let statements complete and just drain them).
@@ -1132,9 +1184,11 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
         --   drain it.
         --    - The next query won't try to cancel it because of txnStatusBeforePipeline,
         --      being TransInStrans, so it will only drain the ROLLBACK, which is great.
-        join $ runPipelineInternal conn (pipelineExec_ "ROLLBACK") $ do
-          st <- STM.readTVar conn.internalConnectionState
-          STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = False}
+        -- TODO: Change internal state update to when ROLLBACK is consumed!
+        let onRollbackSentTxn = do
+              st <- STM.readTVar conn.internalConnectionState
+              STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = False}
+        join $ runPipelineInternal conn (pipelineExec_ "ROLLBACK") SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = onRollbackSentTxn, onPipelineConsumedTxn = pure ()}
 
   -- Different threads might be racing to send their pipelines,
   -- so we choose the winner with a mutex
@@ -1258,14 +1312,14 @@ acquireOwnershipOfOrphanedQueries conn = do
           -- TODO: We should either move the WeakThreadId owner into the full pipeline,
           -- or change this to a `takeWhile` because the internal model allows different
           -- queries to have different owners, even if in practice that shouldn't happen.
-          let activeQueries = currentPipeline st
+          let activeQueries = st.currentPipeline.pipelineStmts
           mustTakeOwnership <- fmap (List.foldl' (||) False) $ forM activeQueries $ \QueryState {queryOwner} ->
             -- See Note [`timeout` uses the same ThreadId] for why having the same ThreadId _still_ means
             -- we need to cancel and drain those queries
             if queryOwner == thisThreadId then pure True else threadDoesNotExist queryOwner
           if mustTakeOwnership
             then do
-              STM.atomically $ STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = map (\qs -> qs {queryOwner = thisThreadId}) $ currentPipeline st}
+              STM.atomically $ STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = PipelineState (map (\qs -> qs {queryOwner = thisThreadId}) st.currentPipeline.pipelineStmts) st.currentPipeline.onPipelineConsumed}
               let owner = map queryOwner activeQueries
               debugPrint $ "We (" ++ show thisThreadId ++ ") took ownership of the pipeline orphaned by " ++ show owner
               pure $ map queryIdentifier activeQueries
@@ -1400,50 +1454,57 @@ pipelineExecInternal qs =
 -- query results are consumed or an error occurs.
 -- Anything else is not officially supported by Hpgsql and may result in deadlocks or undefined behaviour.
 runPipeline :: HPgConnection -> Pipeline a -> IO a
-runPipeline conn pip = runPipelineInternal conn pip (pure ())
+runPipeline conn pip = runPipelineInternal conn pip SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = pure (), onPipelineConsumedTxn = pure ()}
 
 -- | Sends a Pipeline coupled with an STM transaction that runs when
 -- the messages cross the userspace/kernel frontier (aka "are sent").
-runPipelineInternal :: HPgConnection -> Pipeline a -> STM () -> IO a
-runPipelineInternal conn (Pipeline (NE.nonEmpty -> mQueries) run) onMsgsSentTxn =
-  case mQueries of
-    Nothing -> pure $ run conn []
-    Just queries -> do
-      sendPipeline
-        conn
-        (fmap (\SingleQuery {queryString, preparedStmtHash} -> (queryString, ExtendedQuery, preparedStmtHash)) queries)
-        ( \st encCtx ->
-            let toMessages alreadyParsed (SingleQuery qryString qryParams preparedStmtHash) =
-                  let paramOidsAndValues = map ($ encCtx) qryParams
-                   in ( if not alreadyParsed
-                          then
-                            [SomeMessage $ Parse qryString (map fst paramOidsAndValues) preparedStmtHash]
-                          else []
-                      )
-                        ++ [ SomeMessage $
-                               Bind
-                                 { paramsValuesInOrder = map snd paramOidsAndValues,
-                                   resultColumnFmts = 1,
-                                   preparedStmtHash
-                                 },
-                             SomeMessage Describe,
-                             SomeMessage Execute
-                           ]
-                queryMsgs =
-                  mconcat $
-                    snd $
-                      List.mapAccumL
-                        ( \pnames qry ->
-                            case qry.preparedStmtHash of
-                              Nothing -> (pnames, toMessages False qry)
-                              Just psh -> (Set.insert psh pnames, toMessages (psh `Set.member` pnames) qry)
-                        )
-                        st.preparedStatementNames
-                        (NE.toList queries)
-             in queryMsgs ++ [SomeMessage Sync] -- concatMap toMessages queries ++ [SomeMessage Sync])
-        )
-        onMsgsSentTxn
-        $ \qryIds -> pure $ run conn (NE.toList qryIds)
+runPipelineInternal ::
+  HPgConnection ->
+  Pipeline a ->
+  SendPipelineHooks ->
+  IO a
+runPipelineInternal conn (Pipeline queries run) sendPipelineHooks = do
+  qryIds <-
+    sendPipeline
+      conn
+      ( \st ->
+          let computedPrepStmtName :: SingleQuery -> Either String (Maybe PreparedStatementName)
+              computedPrepStmtName stmt = case stmt.preparedStmtHash of
+                Nothing -> Right Nothing
+                Just prepFn -> case prepFn st.encodingContext of
+                  Left err -> Left err
+                  Right pn -> Right $ Just pn
+              toMessages alreadyParsed stmt prepName =
+                let paramOidsAndValues = map ($ st.encodingContext) stmt.queryParams
+                 in ( if alreadyParsed
+                        then []
+                        else
+                          [SomeMessage $ Parse stmt.queryString (map fst paramOidsAndValues) (show <$> prepName)]
+                    )
+                      ++ [ SomeMessage $
+                             Bind
+                               { paramsValuesInOrder = map snd paramOidsAndValues,
+                                 resultColumnFmts = 1,
+                                 preparedStmtName = show <$> prepName
+                               },
+                           SomeMessage Describe,
+                           SomeMessage Execute
+                         ]
+              toQry stmt mPrepStmtName = (stmt.queryString, ExtendedQuery, mPrepStmtName)
+           in case foldM
+                ( \(pnames, allStmts, allMsgs) qry ->
+                    case computedPrepStmtName qry of
+                      Right Nothing -> Right (pnames, allStmts ++ [toQry qry Nothing], allMsgs ++ toMessages False qry Nothing)
+                      Right mPrepName@(Just prepStmtName) -> Right (Set.insert prepStmtName pnames, allStmts ++ [toQry qry mPrepName], allMsgs ++ toMessages (prepStmtName `Set.member` pnames) qry mPrepName)
+                      Left err -> Left (qry.queryString, err)
+                )
+                (st.preparedStatementNames, [], [])
+                queries of
+                Left err -> Left err
+                Right (_, allStmts, msgsPerStmt) -> if null allStmts then Right ([], []) else Right (allStmts, msgsPerStmt ++ [SomeMessage Sync])
+      )
+      sendPipelineHooks
+  pure $ run conn qryIds
 
 data WhichRowDecoder a = ApplicativeRowDecoder !([FieldInfo] -> RowDecoder a) | MonadicRowDecoder !(RowDecoderMonadic a)
 
@@ -1463,7 +1524,7 @@ consumeStreamingResults rp conn qryId = S.effect $ do
         Left3 _noData -> throwIrrecoverableErrorWithStatement qText "You have sent a count-returning query but expected it to be a rows-returning query. This is not supported."
         Right3 _copyInResponse -> throwIrrecoverableErrorWithStatement qText "You have sent a COPY FROM STDIN query but expected it to be a rows-returning query. This is not supported."
         Middle3 (RowDescription coltypes) -> do
-          encodingContext <- readMVar conn.encodingContext
+          encodingContext <- (.encodingContext) <$> STM.atomically (STM.readTVar conn.internalConnectionState)
           let numResultColumns = length coltypes
               mkColInfo (colName, oid) = FieldInfo oid (Just colName) encodingContext
               colInfos = map mkColInfo coltypes
@@ -1568,20 +1629,24 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
   -- run in a different implicit transaction, which could be unexpected.
   whenNonEmpty firstQueries $ const $ throwIrrecoverableError "Query for COPY must not have other SQL statements"
   thisThreadId <- getMyWeakThreadId
-  sendPipeline
-    conn
-    ((queryString, CopyQuery StillCopying, Nothing) :| [])
-    ( \_st encCtx ->
-        let paramOidsAndValues = map ($ encCtx) queryParams
-         in [ SomeMessage $ Parse queryString (map fst paramOidsAndValues) Nothing,
-              SomeMessage $ Bind {paramsValuesInOrder = map snd paramOidsAndValues, resultColumnFmts = 0, preparedStmtHash = Nothing},
-              -- We don't send Msgs.Describe because we expect CopyInResponse in place of NoData
-              SomeMessage Execute,
-              SomeMessage Sync
-            ]
-    )
-    (pure ())
-    $ \(qryId :| _) -> do
+  qryIds <-
+    sendPipeline
+      conn
+      ( \st ->
+          let paramOidsAndValues = map ($ st.encodingContext) queryParams
+           in Right
+                ( [(queryString, CopyQuery StillCopying, Nothing)],
+                  [ SomeMessage $ Parse queryString (map fst paramOidsAndValues) Nothing,
+                    SomeMessage $ Bind {paramsValuesInOrder = map snd paramOidsAndValues, resultColumnFmts = 0, preparedStmtName = Nothing},
+                    -- We don't send Msgs.Describe because we expect CopyInResponse in place of NoData
+                    SomeMessage Execute,
+                    SomeMessage Sync
+                  ]
+                )
+      )
+      SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = pure (), onPipelineConsumedTxn = pure ()}
+  case qryIds of
+    [qryId] -> do
       -- Keep receiving until we're either in copy-in mode (CopyInResponse) or Parse/Bind/
       -- Execute failed and we've drained all the way to ReadyForQuery
       let receiveUntilCopyReadyOrError = do
@@ -1603,6 +1668,7 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
           -- This is an internal method, and this expectation is part of
           -- our contract.
           copyFn qryId
+    _ -> throwIrrecoverableErrorWithStatement queryString "Internal error in Hpgsql: expected one QueryId for a COPY statement"
 
 -- | Copies rows into a table with the binary COPY protocol.
 -- This must be a "COPY table FROM STDIN WITH (FORMAT BINARY)"-like statement.
@@ -1621,9 +1687,9 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
 copyFromS :: forall r b. (ToPgRow r) => HPgConnection -> Query -> Stream (Of r) IO b -> IO (Int64, b)
 copyFromS conn copyQ allRows =
   withCopyInternal conn copyQ $ \qryId -> do
-    -- Take the controlMsgsLock to flush all buffers
+    -- Take the controlMsgsLock and release it only to flush all buffers
     withControlMsgsLock conn (const $ pure ()) (const $ pure ()) (const $ pure ())
-    encCtx <- readMVar conn.encodingContext
+    encCtx <- (.encodingContext) <$> STM.atomically (STM.readTVar conn.internalConnectionState)
     let !toBinaryRow = rowEncoder.toBinaryCopyBytes encCtx
         numColsBs = Builder.int16BE $ fromIntegral $ length $ rowEncoder.toTypeOids (Proxy @r)
     rethrowAsIrrecoverable $ nonAtomicSendMsg conn $ CopyData $ Builder.byteString "PGCOPY\n\xff\r\n\0" <> Builder.int32BE 0 <> Builder.int32BE 0
@@ -1693,16 +1759,16 @@ putCopyError :: HPgConnection -> String -> IO ()
 putCopyError conn causeForFailure = withControlMsgsLock conn (const $ pure ()) (const $ pure ()) $ const $ do
   mCopyState <-
     STM.atomically $
-      STM.readTVar (internalConnectionState conn) >>= \st -> pure $ case currentPipeline st of
+      STM.readTVar (internalConnectionState conn) >>= \st -> pure $ case st.currentPipeline.pipelineStmts of
         [QueryState {queryProtocol = CopyQuery copyState}] -> Just copyState
         _ -> Nothing
   case mCopyState of
     Just StillCopying -> do
       let markCopyFailSent = do
-            let sttv = internalConnectionState conn
+            let sttv = conn.internalConnectionState
             st <- STM.readTVar sttv
-            case currentPipeline st of
-              [qs@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = [qs {queryProtocol = CopyQuery CopyFailAndSyncSent}]}
+            case st.currentPipeline.pipelineStmts of
+              [qs@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar sttv $ st {currentPipeline = PipelineState [qs {queryProtocol = CopyQuery CopyFailAndSyncSent}] st.currentPipeline.onPipelineConsumed}
               _ -> throwIrrecoverableError "Impossible: when marking CopyFail state was invalid"
       atomicallySendControlMsgs_ conn ([SomeMessage $ Msgs.CopyFail causeForFailure, SomeMessage Sync], markCopyFailSent)
       -- Drain the backend's next messages, which should be ErrorResponse and ReadyForQuery
@@ -1717,7 +1783,7 @@ copyEnd conn = do
   thisThreadId <- getMyWeakThreadId
   qryId <- STM.atomically $ do
     st <- STM.readTVar conn.internalConnectionState
-    case st.currentPipeline of
+    case st.currentPipeline.pipelineStmts of
       [] -> throwIrrecoverableErrorWithStatement "Call to copyEnd" "No active COPY statement when running copyEnd"
       [qs] -> case qs.queryProtocol of
         ExtendedQuery -> throwIrrecoverableErrorWithStatement "Call to copyEnd" "No active COPY statement when running copyEnd, but rather there was a regular query"
@@ -1737,8 +1803,8 @@ copyEndInternal conn qryId = do
         -- When CopyDone+Sync are sent, we must update the connection state
         let sttv = internalConnectionState conn
         st <- STM.readTVar sttv
-        case currentPipeline st of
-          [q@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar sttv $ st {currentPipeline = [q {queryProtocol = CopyQuery CopyDoneAndSyncSent}]}
+        case st.currentPipeline.pipelineStmts of
+          [q@QueryState {queryProtocol = CopyQuery StillCopying}] -> STM.writeTVar sttv $ st {currentPipeline = PipelineState [q {queryProtocol = CopyQuery CopyDoneAndSyncSent}] st.currentPipeline.onPipelineConsumed}
           _ -> throwIrrecoverableError "putCopyEnd called but there was no active COPY statement"
     )
   qText <- lookupQueryText conn qryId

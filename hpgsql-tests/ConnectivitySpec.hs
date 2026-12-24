@@ -15,8 +15,8 @@ import DbUtils
 import Hpgsql
 import Hpgsql.Cancellation (cancelActiveStatement)
 import Hpgsql.Connection (connect, connectionIsClosed, getBackendPid, withConnection)
-import Hpgsql.Internal.InternalTypes (ConnectOpts (..), ConnectionString (..))
-import Hpgsql.Query (mkQuery, sql)
+import Hpgsql.Internal.InternalTypes (ConnectionString (..))
+import Hpgsql.Query (mkQuery)
 import Hpgsql.Types (Only (..))
 import System.Timeout (timeout)
 import Test.Hspec

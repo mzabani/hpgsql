@@ -1,10 +1,8 @@
 module TestUtils (genJsonValue) where
 
-import Control.Monad (guard)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Aeson.Key
 import qualified Data.Aeson.KeyMap as Aeson.KeyMap
-import qualified Data.Text as Text
 import qualified Data.Vector as Vector
 import Hedgehog (Gen)
 import qualified Hedgehog.Gen as Gen

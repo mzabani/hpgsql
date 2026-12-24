@@ -1,7 +1,7 @@
 module ThreadSafetySpec where
 
-import Control.Concurrent (modifyMVar_, myThreadId, threadDelay)
-import Control.Concurrent.Async (Concurrently (..), cancel, forConcurrently, forConcurrently_, mapConcurrently, wait, withAsync)
+import Control.Concurrent (myThreadId, threadDelay)
+import Control.Concurrent.Async (Concurrently (..), cancel, forConcurrently_, mapConcurrently, wait, withAsync)
 import Control.Exception.Safe (SomeException, try)
 import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -11,7 +11,6 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import DbUtils
   ( aroundConn,
-    irrecoverableErrorMustContain,
     irrecoverableErrorWithMsg,
     pgErrorMustContain,
     testConnInfo,
@@ -22,7 +21,7 @@ import Hpgsql.Cancellation (cancelActiveStatement)
 import Hpgsql.Connection (withConnection)
 import Hpgsql.Copy (copyFromS, putCopyData, withCopy)
 import Hpgsql.Encoding (FromPgRow (..))
-import Hpgsql.Pipeline (pipeline, pipelineExec, pipelineS, pipelineWith, runPipeline)
+import Hpgsql.Pipeline (pipelineExec, pipelineS, pipelineWith, runPipeline)
 import Hpgsql.Query (sql)
 import Hpgsql.Transaction (TransactionStatus (..), transactionStatus)
 import Hpgsql.Types (Only (..))
@@ -391,7 +390,7 @@ interruptingQueryInsideTransactionPreservesSemantics conn = withRollback conn $ 
 interruptingCopyInsideTransactionDoesNotPreserveSemantics :: HPgConnection -> IO ()
 interruptingCopyInsideTransactionDoesNotPreserveSemantics conn = do
   -- The last "execute" inside `go` will throw an IrrecoverableError
-  withRollback conn go `shouldThrow` irrecoverableErrorWithMsg "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics preserving action possible."
+  withRollback conn go `shouldThrow` irrecoverableErrorWithMsg "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics-preserving action possible."
   where
     go = do
       execute_ conn [sql|CREATE TABLE employee (employee_id SERIAL PRIMARY KEY, employee_name TEXT NOT NULL);|]
