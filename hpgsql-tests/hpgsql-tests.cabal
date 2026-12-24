@@ -75,7 +75,7 @@ executable hpgsql-tests
       TypeOperators
       ViewPatterns
   -- -optP-Wno-nonportable-include-path fixes macOS builds: https://github.com/haskell/cabal/issues/4739#issuecomment-359209133
-  ghc-options: -O1 -rtsopts -Wunused-packages -optP-Wno-nonportable-include-path
+  ghc-options: -O1 -rtsopts -Wunused-packages -Wunused-imports -optP-Wno-nonportable-include-path
   if flag(threaded)
     ghc-options: -threaded "-with-rtsopts=-N"
   else
@@ -95,7 +95,6 @@ executable hpgsql-tests
     , hspec-hedgehog
     , network-uri
     , postgresql-simple
-    , random
     , safe-exceptions
     , scientific
     , streaming

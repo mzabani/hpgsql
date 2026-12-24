@@ -2,22 +2,19 @@ module PreparedStatementsSpec where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, withAsync)
-import Control.Exception.Safe (SomeException, try)
 import Control.Monad (forM_)
 import Data.Int (Int32)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (isJust)
 import Data.Text (Text)
-import DbUtils (aroundConn, irrecoverableErrorWithMsg, irrecoverableErrorWithMsgAndStmt, pgErrorMustContain, withRollback)
-import GHC.Float (castFloatToWord32)
-import Hpgsql (ErrorDetail (..), HPgConnection, PostgresError, execute_, query, query1)
+import DbUtils (aroundConn, irrecoverableErrorWithMsgAndStmt, withRollback)
+import Hpgsql (query, query1)
 import Hpgsql.Connection (ResetConnectionOpts (..), resetConnectionState)
-import Hpgsql.Encoding (FieldEncoder (..), ToPgField (..), rowDecoder)
-import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..))
-import Hpgsql.Pipeline (pipeline, pipelineExec_, runPipeline)
+import Hpgsql.Encoding (FieldEncoder (..), ToPgField (..))
+import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (preparedStmtHash))
+import Hpgsql.Pipeline (pipeline, runPipeline)
 import Hpgsql.Query (breakQueryIntoStatements, escapeIdentifier, mkQuery, nonPreparedStatement, preparedStatement, sql, sqlPrep, vALUES)
 import Hpgsql.Types (Only (..))
-import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec

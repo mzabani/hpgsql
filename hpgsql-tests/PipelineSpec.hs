@@ -3,7 +3,6 @@ module PipelineSpec where
 import Control.Concurrent.Async (forConcurrently_)
 import Control.Monad.IO.Class (liftIO)
 import Data.Int (Int64)
-import Data.String (fromString)
 import DbUtils
   ( aroundConn,
     irrecoverableErrorWithMsg,
@@ -15,7 +14,7 @@ import qualified Hedgehog as Gen
 import qualified Hedgehog.Gen as Gen
 import Hpgsql
 import Hpgsql.Encoding (FromPgRow (..), RowDecoder (..))
-import Hpgsql.Pipeline (pipeline, pipeline1, pipelineExec, pipelineExec_, pipelineS, pipelineSWith, pipelineWith, runPipeline)
+import Hpgsql.Pipeline (pipeline1, pipelineExec, pipelineSWith, pipelineWith, runPipeline)
 import Hpgsql.Query (Query, nonPreparedStatement, preparedStatement, sql)
 import Hpgsql.Types (Only (..))
 import qualified Streaming.Prelude as S

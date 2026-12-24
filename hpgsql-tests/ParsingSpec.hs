@@ -1,44 +1,19 @@
 module ParsingSpec where
 
 import Control.Exception (SomeException, evaluate, try)
-import Control.Monad
-  ( forM,
-    forM_,
-    forever,
-    guard,
-    unless,
-    void,
-    when,
-  )
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import qualified Data.List as List
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
-import Data.Map (Map)
-import qualified Data.Map as Map
-import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
-import Data.Set (Set)
-import qualified Data.Set as Set
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Text.Encoding (encodeUtf8)
-import qualified Data.Text.IO as Text
-import Debug.Trace
-import GHC.Num (Natural)
 import Hedgehog (Gen, annotateShow, forAll, (===))
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
-import Hpgsql.Encoding (ToPgRow (..))
 import Hpgsql.Internal.InternalTypes (Query (..), SingleQuery (..))
 import Hpgsql.ParsingInternal (BlockOrNotBlock (..), ParsingOpts (..), QQExprKind (..), blockListText, flattenBlocks, parseSql)
 import Hpgsql.Query (breakQueryIntoStatements, mkQuery, sql)
-import Hpgsql.Types (Only (..))
-import Streaming (Of (..), Stream)
-import qualified Streaming.Internal as S
-import qualified Streaming.Prelude as S
-import System.IO.Unsafe (unsafePerformIO)
-import System.Mem (performGC, performMajorGC)
-import System.Random (mkStdGen, randomR)
 import Test.Hspec
 import Test.Hspec.Hedgehog (hedgehog)
 

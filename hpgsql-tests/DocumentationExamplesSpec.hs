@@ -4,10 +4,9 @@ module DocumentationExamplesSpec where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Concurrently (..), runConcurrently)
-import Control.Exception.Safe (SomeException, bracket, fromException, onException, throwString, try, tryAny)
-import Control.Monad (forM_, void)
+import Control.Exception.Safe (SomeException, bracket, throwString, tryAny)
+import Control.Monad (void)
 import qualified Data.Aeson as Aeson
-import Data.IORef (newIORef, readIORef, writeIORef)
 import qualified Data.List as List
 import Data.Text (Text)
 import Data.Vector (Vector)

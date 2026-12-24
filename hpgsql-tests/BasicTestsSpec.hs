@@ -14,10 +14,9 @@ import Hpgsql.Connection (getParameterStatus)
 import Hpgsql.Encoding (FromPgRow (..))
 import Hpgsql.Encoding.RowDecoderMonadic (toMonadicRowDecoder)
 import Hpgsql.Pipeline (pipelineExec, pipelineExec_, runPipeline)
-import Hpgsql.Query (mkQuery, sql, sqlPrep)
+import Hpgsql.Query (mkQuery, sqlPrep)
 import Hpgsql.Transaction (TransactionStatus (..), transactionStatus)
 import Hpgsql.Types (Only (..))
-import Streaming (Of (..))
 import qualified Streaming.Prelude as S
 import Test.Hspec
 

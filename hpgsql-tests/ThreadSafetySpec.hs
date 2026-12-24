@@ -1,7 +1,7 @@
 module ThreadSafetySpec where
 
-import Control.Concurrent (modifyMVar_, myThreadId, threadDelay)
-import Control.Concurrent.Async (Concurrently (..), cancel, forConcurrently, forConcurrently_, mapConcurrently, wait, withAsync)
+import Control.Concurrent (myThreadId, threadDelay)
+import Control.Concurrent.Async (Concurrently (..), cancel, forConcurrently_, mapConcurrently, wait, withAsync)
 import Control.Exception.Safe (SomeException, try)
 import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -11,7 +11,6 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import DbUtils
   ( aroundConn,
-    irrecoverableErrorMustContain,
     irrecoverableErrorWithMsg,
     pgErrorMustContain,
     testConnInfo,
@@ -22,7 +21,7 @@ import Hpgsql.Cancellation (cancelActiveStatement)
 import Hpgsql.Connection (withConnection)
 import Hpgsql.Copy (copyFromS, putCopyData, withCopy)
 import Hpgsql.Encoding (FromPgRow (..))
-import Hpgsql.Pipeline (pipeline, pipelineExec, pipelineS, pipelineWith, runPipeline)
+import Hpgsql.Pipeline (pipelineExec, pipelineS, pipelineWith, runPipeline)
 import Hpgsql.Query (sql)
 import Hpgsql.Transaction (TransactionStatus (..), transactionStatus)
 import Hpgsql.Types (Only (..))
