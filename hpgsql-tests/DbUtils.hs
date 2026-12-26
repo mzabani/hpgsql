@@ -1,23 +1,17 @@
 module DbUtils where
 
 import Control.Exception.Safe (fromException, throw, try)
-import Control.Monad
-  ( forM_,
-    void,
-  )
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Data.String (fromString)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Hpgsql (ErrorDetail (..), HPgConnection, IrrecoverableHpgsqlError (..), PostgresError (..), execute, execute_)
-import Hpgsql.Connection (defaultConnectOpts, withConnection, withConnectionOpts)
+import Hpgsql (ErrorDetail (..), HPgConnection, IrrecoverableHpgsqlError (..), PostgresError (..), execute_)
+import Hpgsql.Connection (defaultConnectOpts, withConnectionOpts)
 import Hpgsql.Internal.InternalTypes (ConnectOpts (..), ConnectionString (..))
 import System.Environment (getEnv, lookupEnv)
-import System.Mem (performGC)
 import Test.Hspec
 
 testConnInfo :: IO ConnectionString

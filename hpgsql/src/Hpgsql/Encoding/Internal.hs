@@ -2016,7 +2016,7 @@ instance (KnownSymbol ctorName) => EnumEncoder (M1 C ('MetaCons ctorName ctorFix
 -- | Returns a `FieldEncoder` that is sent without a type OID in queries.
 -- This means postgres will try to infer the type of these arguments.
 -- Check `typedFieldEncoder` if you're interested in encoding your custom types,
--- you probably don't need this.
+-- as you probably don't need this.
 untypedFieldEncoder :: (EncodingContext -> a -> BinaryField) -> FieldEncoder a
 untypedFieldEncoder enc = FieldEncoder {toTypeOid = \_ -> Nothing, toPgField = enc}
 

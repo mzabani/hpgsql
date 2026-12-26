@@ -1,7 +1,7 @@
 module TransactionSpec where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Concurrently (..), concurrently, runConcurrently)
+import Control.Concurrent.Async (concurrently)
 import Control.Exception.Safe (Exception, SomeException, throwIO, throwString)
 import Control.Monad (forM_)
 import qualified Data.List as List

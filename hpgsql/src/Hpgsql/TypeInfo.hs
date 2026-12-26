@@ -99,6 +99,7 @@ module Hpgsql.TypeInfo
   )
 where
 
+import Data.Hashable (Hashable)
 import Data.Int (Int32)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -106,7 +107,7 @@ import Data.Text (Text)
 
 newtype Oid = Oid Int32
   deriving stock (Show)
-  deriving newtype (Eq, Real, Num, Ord, Integral, Enum)
+  deriving newtype (Eq, Hashable, Real, Num, Ord, Integral, Enum)
 
 data TypeInfo = TypeInfo
   { typeOid :: !Oid,

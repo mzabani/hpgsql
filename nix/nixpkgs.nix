@@ -18,8 +18,8 @@ let
                 else drv: drv;
           in {
             # The pinned nixpkgs defaults to crypton 1.0.6, which still uses memory
-            hpgsql = final.haskell.lib.dontCheck (hsSuper.hpgsql.override { crypton = hsSelf.crypton_1_1_2; });
-            hpgsql-tests = maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-tests);
+            hpgsql = final.haskell.lib.compose.appendConfigureFlag "--ghc-options=-Werror" (final.haskell.lib.dontCheck (hsSuper.hpgsql.override { crypton = hsSelf.crypton_1_1_2; }));
+            hpgsql-tests = final.haskell.lib.compose.appendConfigureFlag "--ghc-options=-Werror" (maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-tests));
             hpgsql-benchmarks = maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-benchmarks);
             hpgsql-simple-compat = final.haskell.lib.dontCheck hsSuper.hpgsql-simple-compat;
             hpgsql-simple-compat-tests = maybeDisableThreaded (final.haskell.lib.dontCheck hsSuper.hpgsql-simple-compat-tests);

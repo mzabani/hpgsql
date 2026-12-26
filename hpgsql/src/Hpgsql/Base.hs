@@ -65,8 +65,3 @@ whenJust :: (Applicative m) => Maybe a -> (a -> m ()) -> m ()
 whenJust m f = case m of
   Nothing -> pure ()
   Just v -> f v
-
--- whenM :: IO Bool -> IO a -> IO ()
--- whenM cond f = do
---   v <- cond
---   when v $ void f

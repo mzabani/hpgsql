@@ -1,7 +1,7 @@
 module Main where
 
 import qualified AllSpecs
-import GHC.RTS.Flags (RTSFlags (..), getRTSFlags)
+import GHC.RTS.Flags (getRTSFlags)
 import qualified System.IO as IO
 import Test.Hspec
 

@@ -84,7 +84,7 @@ data PasswordMessage
 data BackendKeyData = BackendKeyData {backendPid :: !Int32, backendSecretKey :: !BS.ByteString}
   deriving stock (Show)
 
-data Bind = Bind {paramsValuesInOrder :: ![BinaryField], resultColumnFmts :: !Int, preparedStmtHash :: !(Maybe String)}
+data Bind = Bind {paramsValuesInOrder :: ![BinaryField], resultColumnFmts :: !Int, preparedStmtName :: !(Maybe String)}
   deriving stock (Show)
 
 -- | PId first, secret key second
@@ -119,7 +119,7 @@ newtype Query = Query ByteString
 instance Show Query where
   show _ = "Query"
 
-data Parse = Parse {queryString :: !ByteString, specifiedParameterTypes :: ![Maybe Oid], preparedStmtHash :: !(Maybe String)}
+data Parse = Parse {queryString :: !ByteString, specifiedParameterTypes :: ![Maybe Oid], preparedStmtName :: !(Maybe String)}
 
 instance Show Parse where
   show Parse {..} = "Parse (" ++ show (length specifiedParameterTypes) ++ " params specified) - " ++ show queryString
@@ -298,36 +298,36 @@ bytestringToHex = BS.concatMap (\w -> let (hi, lo) = w `divMod` 16 in BS.pack [h
       | otherwise = n + 87
 
 instance ToPgMessage Bind where
-  toPgMessage Bind {..} =
+  toPgMessage bindMsg =
     let unnamedDestPortal = Builder.nulTerminatedUtf8String ""
-        preparedStmtName = Builder.nulTerminatedUtf8String $ fromMaybe "" preparedStmtHash
+        preparedStmtName = Builder.nulTerminatedUtf8String $ fromMaybe "" bindMsg.preparedStmtName
         numParamFmtCodesAllBinary :: Int16 = 1
         fmtCodesBinary :: Int16 = 1
-        numQryParams :: Int16 = fromIntegral $ length paramsValuesInOrder
+        numQryParams :: Int16 = fromIntegral $ length bindMsg.paramsValuesInOrder
         paramsLenAndVals =
           Builder.lazyByteString $
             Builder.toLazyByteString $
               mconcat $
                 map
                   Builder.binaryField
-                  paramsValuesInOrder
-        numResultColumnsFmtCodes :: Int16 = fromIntegral resultColumnFmts
+                  bindMsg.paramsValuesInOrder
+        numResultColumnsFmtCodes :: Int16 = fromIntegral bindMsg.resultColumnFmts
         resultColumnsFmtCodes =
           mconcat $
             map
               (const $ Builder.int16BE 1)
-              [1 .. resultColumnFmts]
+              [1 .. bindMsg.resultColumnFmts]
         contents = unnamedDestPortal <> preparedStmtName <> Builder.int16BE numParamFmtCodesAllBinary <> Builder.int16BE fmtCodesBinary <> Builder.int16BE numQryParams <> paramsLenAndVals <> Builder.int16BE numResultColumnsFmtCodes <> resultColumnsFmtCodes
         contentsLen = fromIntegral $ LBS.length $ Builder.toLazyByteString contents
      in Builder.char7 'B' <> Builder.int32BE (4 + contentsLen) <> contents
 
 instance ToPgMessage Parse where
-  toPgMessage Parse {..} =
-    let preparedStmtName = Builder.nulTerminatedUtf8String $ fromMaybe "" preparedStmtHash
-        numParamsSpecified :: Int16 = fromIntegral $ length specifiedParameterTypes
+  toPgMessage parseMsg =
+    let preparedStmtName = Builder.nulTerminatedUtf8String $ fromMaybe "" parseMsg.preparedStmtName
+        numParamsSpecified :: Int16 = fromIntegral $ length parseMsg.specifiedParameterTypes
         -- A 0 for an OID means "type unspecified", and is what we use when we don't know the type
-        paramOids = mconcat $ map (Builder.int32BE . maybe 0 fromIntegral) specifiedParameterTypes
-        contents = preparedStmtName <> Builder.byteString queryString <> Builder.word8 0 <> Builder.int16BE numParamsSpecified <> paramOids
+        paramOids = mconcat $ map (Builder.int32BE . maybe 0 fromIntegral) parseMsg.specifiedParameterTypes
+        contents = preparedStmtName <> Builder.byteString parseMsg.queryString <> Builder.word8 0 <> Builder.int16BE numParamsSpecified <> paramOids
         contentsLen = fromIntegral $ LBS.length $ Builder.toLazyByteString contents
      in Builder.char7 'P' <> Builder.int32BE (4 + contentsLen) <> contents
 
