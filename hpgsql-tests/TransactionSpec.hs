@@ -1,7 +1,7 @@
 module TransactionSpec where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently)
+import Control.Concurrent.Async (cancel, concurrently, wait, withAsync)
 import Control.Exception.Safe (Exception, SomeException, throwIO, throwString)
 import Control.Monad (forM_)
 import qualified Data.List as List
@@ -18,7 +18,8 @@ import Hpgsql.Transaction
     withTransaction,
     withTransactionMode,
   )
-import Hpgsql.Types (Only)
+import Hpgsql.Types (Only (..))
+import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec
@@ -35,6 +36,9 @@ spec = aroundConn $ describe "Hpgsql.Transaction" $ parallel $ do
   it
     "withTransaction issues ROLLBACK when the inner action is killed by an asynchronous exception"
     withTransactionRollsBackOnAsyncException
+  it
+    "stress test: a different thread sharing the connection is never crashed by another thread's in-flight automatic ROLLBACK"
+    rollbackInFlightInterruptionStress
 
 everyBeginCombinationIsValid :: HPgConnection -> IO ()
 everyBeginCombinationIsValid conn =
@@ -77,7 +81,7 @@ withTransactionRollsBackOnAsyncException conn = do
       ( withTransaction conn $ do
           transactionStatus conn `shouldReturn` TransInTrans
           execute_ conn [sql|CREATE TABLE tx_async_test (v INT NOT NULL)|]
-          execute_ conn [sql|SELECT pg_sleep(3)|]
+          execute_ conn [sql|SELECT pg_sleep(1000)|]
       )
       (threadDelay 1000_000 >> throwString "asynchronous boom")
     )
@@ -91,6 +95,35 @@ withTransactionRollsBackOnAsyncException conn = do
   query conn [sql|SELECT 1 FROM pg_class WHERE relname = 'tx_async_test'|]
     `shouldReturn` ([] :: [Only Int])
   transactionStatus conn `shouldReturn` TransIdle
+
+-- | This is a stress test where we interrupt even the automatic
+-- `ROLLBACK` that we send when `withTransaction` is interrupted,
+-- and we use carefully chosen threads to run the commands so
+-- that `ROLLBACK` is interrupted but its owner thread stays alive
+-- (otherwise it'd be stolen by another thread and drained, a code path
+-- that is already well tested).
+-- This was found by Claude at my request during development, and it's a
+-- generally good stress test to keep around.
+rollbackInFlightInterruptionStress :: HPgConnection -> IO ()
+rollbackInFlightInterruptionStress conn =
+  forM_ [1 .. 2000 :: Int] $ \delayMicros -> do
+    -- Interrupt an explicit transaction and let its issuing thread die
+    withAsync (withTransaction conn $ execute_ conn [sql|SELECT pg_sleep(2)|]) $ \victim ->
+      threadDelay 5_000 >> cancel victim
+
+    -- The next query will trigger our automatic ROLLBACK. But this `timeout` will
+    -- interrupt our code at 3 moments: before ROLLBACK is even sent, after ROLLBACK
+    -- is sent but before "SELECT 1" is, and after both.
+    _ <- timeout delayMicros (query1 conn [sql|SELECT 1|] :: IO (Only Int))
+
+    withAsync (timeout (3 * 1000_000) (query1 conn [sql|SELECT 2|] :: IO (Only Int))) $ \probe -> do
+      -- We (the same thread that may have been left stuck above) retry, which is
+      -- what actually resolves any pending state, exactly like a real caller
+      -- retrying after a timeout would.
+      query1 conn [sql|SELECT 1|] `shouldReturn` (Only (1 :: Int))
+      -- Meanwhile, `probe` -- a genuinely different thread -- must never have
+      -- crashed, and must eventually succeed too.
+      wait probe `shouldReturn` Just (Only (2 :: Int))
 
 data SyncBoom = SyncBoom
   deriving (Show)
