@@ -2,6 +2,7 @@
 
 - Fixes a bug where different prepared statements with the exact same query text but differently typed query arguments resolved to the same prepared statement.
 - Made `resetConnectionState`'s semantics a bit different: it waits for existing queries to finish like most other functions, and is also now interruption-safe.
+- Some TODOs in the codebase relating to extreme edge-cases of interruption safety of `withTransaction` have been squashed, with a stress test for interruption safety added.
 
 ## v0.5.0
 
