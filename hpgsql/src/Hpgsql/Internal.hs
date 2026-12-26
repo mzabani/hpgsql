@@ -1150,7 +1150,7 @@ waitUntilPipelineIsReadyForNewQuery conn CallerGuaranteesWeAreReadyForNewQuery l
     (const $ pure ())
     $ \() -> do
       st <- STM.atomically $ STM.readTVar conn.internalConnectionState
-      when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError $ "Internal bug in hpgsql: caller promised internal state was ready for new query to be sent but it was not. mustIssueRollbackBeforeNextCommand:" <> (Text.pack $ show (st.mustIssueRollbackBeforeNextCommand, st.currentPipeline.pipelineStmts))
+      when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError $ "Internal bug in hpgsql: caller promised internal state was ready for new query to be sent but it was not. mustIssueRollbackBeforeNextCommand:" <> Text.pack (show (st.mustIssueRollbackBeforeNextCommand, st.currentPipeline.pipelineStmts))
       acquiredThing <- STM.atomically lockAcquireStm
       f acquiredThing
 waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockAcquireStm f = do

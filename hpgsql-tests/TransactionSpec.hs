@@ -37,7 +37,7 @@ spec = aroundConn $ describe "Hpgsql.Transaction" $ parallel $ do
     "withTransaction issues ROLLBACK when the inner action is killed by an asynchronous exception"
     withTransactionRollsBackOnAsyncException
   it
-    "stress: a different thread sharing the connection is never crashed by another thread's in-flight automatic ROLLBACK"
+    "stress test: a different thread sharing the connection is never crashed by another thread's in-flight automatic ROLLBACK"
     rollbackInFlightInterruptionStress
 
 everyBeginCombinationIsValid :: HPgConnection -> IO ()
@@ -96,24 +96,24 @@ withTransactionRollsBackOnAsyncException conn = do
     `shouldReturn` ([] :: [Only Int])
   transactionStatus conn `shouldReturn` TransIdle
 
--- | Real-concurrency, real-timing version: sweeps a range of tiny interruption
--- delays to try to land exactly inside the window where a thread has sent its
--- own automatic ROLLBACK but hasn't finished reading the reply yet (`timeout`
--- doesn't kill the thread, so it survives stuck in that state). A second,
--- genuinely different thread touching the connection during that window must
--- never crash, and -- unlike the precise test above -- everything here is real,
--- so we can and do assert the whole thing still resolves correctly.
+-- | This is a stress test where we interrupt even the automatic
+-- `ROLLBACK` that we send when `withTransaction` is interrupted,
+-- and we use carefully chosen threads to run the commands so
+-- that `ROLLBACK` is interrupted but its owner thread stays alive
+-- (otherwise it'd be stolen by another thread and drained, a code path
+-- that is already well tested).
+-- This was found by Claude at my request during development, and it's a
+-- generally good stress test to keep around.
 rollbackInFlightInterruptionStress :: HPgConnection -> IO ()
 rollbackInFlightInterruptionStress conn =
   forM_ [1 .. 2000 :: Int] $ \delayMicros -> do
-    -- Abandon an explicit transaction for real (the owning thread dies), so the
-    -- connection ends up owing a ROLLBACK before its next command.
+    -- Interrupt an explicit transaction and let its issuing thread die
     withAsync (withTransaction conn $ execute_ conn [sql|SELECT pg_sleep(2)|]) $ \victim ->
       threadDelay 5_000 >> cancel victim
 
-    -- Try to resolve the owed ROLLBACK ourselves, interrupting across the swept
-    -- delay (without killing this thread -- `timeout` doesn't) to try to land
-    -- exactly while reading the ROLLBACK's own reply: the window the bug lived in.
+    -- The next query will trigger our automatic ROLLBACK. But this `timeout` will
+    -- interrupt our code at 3 moments: before ROLLBACK is even sent, after ROLLBACK
+    -- is sent but before "SELECT 1" is, and after both.
     _ <- timeout delayMicros (query1 conn [sql|SELECT 1|] :: IO (Only Int))
 
     withAsync (timeout (3 * 1000_000) (query1 conn [sql|SELECT 2|] :: IO (Only Int))) $ \probe -> do
