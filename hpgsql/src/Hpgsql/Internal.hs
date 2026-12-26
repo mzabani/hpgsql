@@ -1185,8 +1185,8 @@ waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockA
       cancelActiveStatement conn onlyDrainNotCancel
       -- Check state again after draining and send a ROLLBACK
       -- if we must.
-      st <- STM.atomically $ STM.readTVar conn.internalConnectionState
-      let mustIssueRollback = st.mustIssueRollbackBeforeNextCommand
+      stAfterDrain <- STM.atomically $ STM.readTVar conn.internalConnectionState
+      let mustIssueRollback = stAfterDrain.mustIssueRollbackBeforeNextCommand
       debugPrint $ "mustIssueRollback: " ++ show mustIssueRollback
       case mustIssueRollback of
         RollbackSent ->
@@ -1207,11 +1207,9 @@ waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockA
         MustSendRollback -> do
           debugPrint "Executing ROLLBACK now that the pipeline is clear."
           let onRollbackSentTxn = do
-                -- (traceShow "onRollbackSentTxn" -> st) <- STM.readTVar conn.internalConnectionState
                 st <- STM.readTVar conn.internalConnectionState
                 STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = RollbackSent}
               onRollbackProcessedTxn = do
-                -- (traceShow "onRollbackProcessedTxn" -> st) <- STM.readTVar conn.internalConnectionState
                 st <- STM.readTVar conn.internalConnectionState
                 if all statementSucceeded st.currentPipeline.pipelineStmts
                   then
@@ -1228,7 +1226,7 @@ waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockA
           -- If the pipeline isn't ready yet (possible if a live thread left an orphaned query
           -- with `timeout`, we just fall back to the STM-checking loop a few lines below where
           -- we wait until the pipeline is ready)
-          when (isRight $ connectionReadyForNewPipeline st) $
+          when (isRight $ connectionReadyForNewPipeline stAfterDrain) $
             join $
               runPipelineInternal conn CallerGuaranteesWeAreReadyForNewQuery (pipelineExec_ "ROLLBACK") SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = onRollbackSentTxn, onPipelineConsumedTxn = onRollbackProcessedTxn}
 
