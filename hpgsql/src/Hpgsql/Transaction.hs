@@ -3,8 +3,8 @@ module Hpgsql.Transaction (withTransaction, withTransactionMode, begin, beginMod
 import qualified Control.Concurrent.STM as STM
 import Control.Exception.Safe (Exception (..), bracketWithError, throw, tryJust)
 import Control.Monad (unless)
-import Hpgsql.Internal (execute_, fullTransactionStatus, transactionStatus)
-import Hpgsql.Internal.InternalTypes (HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError)
+import Hpgsql.Internal (debugPrint, execute_, fullTransactionStatus, transactionStatus)
+import Hpgsql.Internal.InternalTypes (HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError, MustRollbackState (..))
 import Hpgsql.Query (Query)
 import Hpgsql.TransactionStatusInternal (TransactionStatus (..))
 
@@ -112,10 +112,11 @@ withTransactionMode conn il rw f = bracketWithError (beginMode conn il rw) clean
       Just _ex -> do
         -- print _ex
         -- Mark ROLLBACK to be sent before next command
+        debugPrint "Handling withTransactionMode exception"
         STM.atomically $ do
           (_, txnStatus) <- fullTransactionStatus conn.internalConnectionState
           -- The rollback in case of a synchronous exception may have run, so we
           -- don't need another one in that case.
           unless (txnStatus == TransIdle) $ do
             st <- STM.readTVar conn.internalConnectionState
-            STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = True}
+            STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = MustSendRollback}
