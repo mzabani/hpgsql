@@ -141,7 +141,7 @@ import Hpgsql.Base
 import qualified Hpgsql.Builder as Builder
 import Hpgsql.Encoding.Internal (FieldInfo (FieldInfo), FromPgRow (..), RowDecoder (..), RowEncoder (..), ToPgRow (..))
 import Hpgsql.Encoding.RowDecoderMonadic (ConversionState (..), RowDecoderMonadic (..))
-import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PipelineState (..), PostgresError (..), PreparedStatementName, Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, throwIrrecoverableError)
+import Hpgsql.Internal.InternalTypes (BindComplete (..), CommandComplete (..), ConnectOpts (..), ConnectionString (..), CopyInResponse (..), CopyQueryState (..), DataRow (..), Either3 (..), EncodingContext (..), ErrorDetail (..), ErrorResponse (..), HPgConnection (..), InternalConnectionState (..), IrrecoverableHpgsqlError (..), MustRollbackState (..), NoData (..), NotificationResponse (..), ParseComplete (..), Pipeline (..), PipelineState (..), PostgresError (..), PreparedStatementName, Query (..), QueryId (..), QueryProtocol (..), QueryState (..), ReadyForQuery (..), ResetConnectionOpts (..), ResponseMsg (..), ResponseMsgsReceived (..), RowDescription (..), SingleQuery (..), TransactionStatus (..), WeakThreadId (..), mkMutex, queryToByteString, statementSucceeded, throwIrrecoverableError)
 import Hpgsql.Internal.PinnedByteArray (LazyPinnedByteArray, takePgMessageIdentAndLen)
 import qualified Hpgsql.Internal.PinnedByteArray as PBA
 import Hpgsql.Locking (getMyWeakThreadId, withMutex)
@@ -263,7 +263,7 @@ internalConnectOrCancel connectOrCancel connOpts originalConnStr@ConnectionStrin
             { nextQueryId = 0,
               currentPipeline = PipelineState [] (pure ()),
               notificationsReceived = notifQueue,
-              mustIssueRollbackBeforeNextCommand = False,
+              mustIssueRollbackBeforeNextCommand = NeedNotRollback,
               preparedStatementNames = mempty,
               transactionStatusBeforeCurrentPipeline = TransIdle,
               encodingContext
@@ -457,11 +457,6 @@ resetConnectionState conn@HPgConnection {internalConnectionState} mCleanOpts = d
           ++ (if cleanOpts.releaseAdvisoryLocks then ["SELECT pg_advisory_unlock_all()"] else [])
           ++ (if cleanOpts.discardTempTables then ["DISCARD TEMP"] else [])
           ++ (if cleanOpts.discardSequences then ["DISCARD SEQUENCES"] else [])
-      statementSucceeded :: QueryState -> Bool
-      statementSucceeded qs = case qs.responseMsgsState of
-        CommandCompleteReceived {} -> True
-        ReadyForQueryReceived (Right (_cmdComplete :: CommandComplete)) _rq -> True
-        _ -> False
       clearInternalState = do
         st <- STM.readTVar internalConnectionState
         -- Remember that if `DEALLOCATE ALL` succeeds, prepared statements have been deallocated
@@ -470,7 +465,7 @@ resetConnectionState conn@HPgConnection {internalConnectionState} mCleanOpts = d
         when
           (cleanOpts.unlistenAll && all statementSucceeded st.currentPipeline.pipelineStmts)
           clearInternalNotificationQueue
-  runPipelineInternal conn (traverse pipelineExec_ stmts) SendPipelineHooks {afterPipelineReadyForNewQuery = assertNoOpenTransaction, onMsgsSentTxn = pure (), onPipelineConsumedTxn = clearInternalState} >>= sequence_
+  runPipelineInternal conn WaitUntilPipelineReadyForNewQuery (traverse pipelineExec_ stmts) SendPipelineHooks {afterPipelineReadyForNewQuery = assertNoOpenTransaction, onMsgsSentTxn = pure (), onPipelineConsumedTxn = clearInternalState} >>= sequence_
   where
     cleanOpts = fromMaybe ResetConnectionOpts {closeAllCursors = True, resetAll = True, resetRole = True, deallocatePreparedStmts = False, unlistenAll = True, releaseAdvisoryLocks = True, discardTempTables = True, discardSequences = True, checkTransactionState = True} mCleanOpts
     assertNoOpenTransaction = when cleanOpts.checkTransactionState $ do
@@ -1090,6 +1085,7 @@ data SendPipelineHooks = SendPipelineHooks
 -- until the pipeline is ready, which won't happen if we're holding the control-msgs-lock.
 sendPipeline ::
   HPgConnection ->
+  SendPipelineWaitSemantics ->
   -- | Once `sendPipeline` has the control-msgs lock acquired, it's time to compute things that depend
   -- on the `InternalConnectionState` and `EncodingContext`. Hence this function, called for every
   -- statement to be sent. The ability to fail through a `Left` value exists because
@@ -1098,9 +1094,9 @@ sendPipeline ::
   (InternalConnectionState -> Either (ByteString, String) ([(ByteString, QueryProtocol, Maybe PreparedStatementName)], [SomeMessage])) ->
   SendPipelineHooks ->
   IO [QueryId]
-sendPipeline conn mkQueryStateAndMsgs SendPipelineHooks {afterPipelineReadyForNewQuery, onMsgsSentTxn, onPipelineConsumedTxn} = do
+sendPipeline conn waitSemantics mkQueryStateAndMsgs SendPipelineHooks {afterPipelineReadyForNewQuery, onMsgsSentTxn, onPipelineConsumedTxn} = do
   thisWeakThreadId <- getMyWeakThreadId
-  waitUntilPipelineIsReadyForNewQuery conn (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
+  waitUntilPipelineIsReadyForNewQuery conn waitSemantics (getUniqueQueryStatesForNewPipeline thisWeakThreadId) $ \(newPipeline, allMsgs) -> do
     STM.atomically afterPipelineReadyForNewQuery
     -- Note [Only modify nextQueryId]
     -- ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1133,14 +1129,31 @@ sendPipeline conn mkQueryStateAndMsgs SendPipelineHooks {afterPipelineReadyForNe
       STM.writeTVar conn.internalConnectionState (st {nextQueryId = st.nextQueryId + fromIntegral numQueries})
       pure (newPipeline, allMsgs)
 
+data SendPipelineWaitSemantics = CallerGuaranteesWeAreReadyForNewQuery | WaitUntilPipelineReadyForNewQuery
+
 -- | Checks there is no active pipeline and runs the supplied function with the control-msg lock when there
 -- isn't one. If there is an active pipeline, waits until it's done executing (and cancels-drains it if it
 -- has been orphaned) until it can run the supplied function.
 -- The supplied STM transaction runs while the control-msg lock is held.
 -- DO NOT CALL THIS FUNCTION WHILE HOLDING THE CONTROL-MSGS-LOCK, because it needs to wait/block
 -- until the pipeline is ready, which won't happen if we're holding the control-msgs-lock.
-waitUntilPipelineIsReadyForNewQuery :: forall a b. HPgConnection -> STM a -> (a -> IO b) -> IO b
-waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
+waitUntilPipelineIsReadyForNewQuery :: forall a b. HPgConnection -> SendPipelineWaitSemantics -> STM a -> (a -> IO b) -> IO b
+waitUntilPipelineIsReadyForNewQuery conn CallerGuaranteesWeAreReadyForNewQuery lockAcquireStm f = do
+  -- This is just an assertion to make callers honor their promise for waiting semantics
+  -- We need waiting semantics because of the mustIssueRollbackBeforeNextCommand feature,
+  -- where this function calls `runPipeline`, and `runPipeline` calls this function. With
+  -- CallerGuaranteesWeAreReadyForNewQuery, we can avoid an infinite loop.
+  -- TODO: assert control-msgs lock was already acquired by this thread id?
+  withControlMsgsLock
+    conn
+    (const $ pure ())
+    (const $ pure ())
+    $ \() -> do
+      st <- STM.atomically $ STM.readTVar conn.internalConnectionState
+      when (isLeft $ connectionReadyForNewPipeline st) $ throwIrrecoverableError $ "Internal bug in hpgsql: caller promised internal state was ready for new query to be sent but it was not. mustIssueRollbackBeforeNextCommand:" <> (Text.pack $ show (st.mustIssueRollbackBeforeNextCommand, st.currentPipeline.pipelineStmts))
+      acquiredThing <- STM.atomically lockAcquireStm
+      f acquiredThing
+waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockAcquireStm f = do
   thisWeakThreadId <- getMyWeakThreadId
   queriesToDrain <- acquireOwnershipOfOrphanedQueries conn
   withControlMsgsLock
@@ -1157,38 +1170,67 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
           )
     )
     (const $ pure ())
-    $ \(txnStatusBeforePipeline, mustIssueRollback, isCopyCommand) -> do
+    $ \(txnStatusBeforePipeline, mustIssueRollback0, isCopyCommand) -> do
       whenJust isCopyCommand $ \copyCmd ->
         when (not (null queriesToDrain) && txnStatusBeforePipeline == TransInTrans) $ throwIrrecoverableErrorWithStatement copyCmd "Hpgsql cannot resume execution from an interrupted COPY statement inside a transaction, because cancelling COPY would leave the transaction in an error state and completing it could partially complete it. There is no semantics-preserving action possible."
       -- We don't want to send cancellation requests if we're in an explicit transaction
       -- because that would put the transaction in TransInError, which is not semantics-preserving
       -- (so in that case we let statements complete and just drain them).
-      -- Unless of course the transaction was interrupted by an asynchronous exception, in
-      -- which case it's fine to cancel because we're about to ROLLBACK anyway.
-      let onlyDrainNotCancel = txnStatusBeforePipeline == TransInTrans && not mustIssueRollback
+      -- We also don't cancel the ROLLBACK that we sent ourselves, of course: we let it run to completion
+      -- instead.
+      -- If we must send a ROLLBACK anyway, we do cancel the active pipeline (instead of just draining) to speed things up.
+      let onlyDrainNotCancel = mustIssueRollback0 /= MustSendRollback && (txnStatusBeforePipeline == TransInTrans || mustIssueRollback0 == RollbackSent)
+      debugPrint $ "mustIssueRollback0: " ++ show mustIssueRollback0
+      debugPrint $ "Draining only: " ++ show onlyDrainNotCancel
       cancelActiveStatement conn onlyDrainNotCancel
-      -- After draining, we ROLLBACK if we must. A failed command still leaves
-      -- the need for "ROLLBACK", after all.
-      when (mustIssueRollback && not (null queriesToDrain)) $ do
-        debugPrint "Executing ROLLBACK now that the pipeline is clear."
-        -- The command below would go into an infinite loop if not for the
-        -- `not (null queriesToDrain)` check a few lines up, but that's a big hack:
-        -- We couple updating internal connection state to sending the "ROLLBACK"
-        -- to the backend, but if "ROLLBACK" is interrupted here, it's still not
-        -- super clear what might happen. Some thoughts:
-        -- - If interruption happens before ROLLBACK is sent, the state will still have
-        --   mustIssueRollbackBeforeNextCommand=True. But without queries to drain,
-        --   this code will never run => Problem! TODO how do we fix this?
-        -- - If ROLLBACK gets sent, internal state will be updated with
-        --   mustIssueRollbackBeforeNextCommand=False. The next query will try to
-        --   drain it.
-        --    - The next query won't try to cancel it because of txnStatusBeforePipeline,
-        --      being TransInStrans, so it will only drain the ROLLBACK, which is great.
-        -- TODO: Change internal state update to when ROLLBACK is consumed!
-        let onRollbackSentTxn = do
-              st <- STM.readTVar conn.internalConnectionState
-              STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = False}
-        join $ runPipelineInternal conn (pipelineExec_ "ROLLBACK") SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = onRollbackSentTxn, onPipelineConsumedTxn = pure ()}
+      -- Check state again after draining and send a ROLLBACK
+      -- if we must.
+      st <- STM.atomically $ STM.readTVar conn.internalConnectionState
+      let mustIssueRollback = st.mustIssueRollbackBeforeNextCommand
+      debugPrint $ "mustIssueRollback: " ++ show mustIssueRollback
+      case mustIssueRollback of
+        RollbackSent ->
+          -- This might be that:
+          -- 1. Thread 1 had a `withTransaction` block interrupted by a `timeout` and set MustSendRollback.
+          -- 2. Thread 1 tried to send a query with a `timeout` that waited until ROLLBACK was sent but interrupted before sending the actual query. So left state=RollbackSent.
+          -- 3. Thread 2 tries to send a query and in this function concludes there is nothing to drain
+          --    because the active ROLLBACK is part of a live thread (Thread 1).
+          --
+          -- The secret sauce here is that "RollbackSent" at this stage really is exactly the same as
+          -- "some other query owned by a live thread is still running", and the right thing to do
+          -- in that case is to just wait for the active pipeline to be consumed.
+          -- If thread 1 refuses to use the connection further and make progress, this will be a deadlock,
+          -- but it's the same as with any other queries; nothing to do with the automatic rollback
+          -- feature.
+          pure ()
+        NeedNotRollback -> pure ()
+        MustSendRollback -> do
+          debugPrint "Executing ROLLBACK now that the pipeline is clear."
+          let onRollbackSentTxn = do
+                -- (traceShow "onRollbackSentTxn" -> st) <- STM.readTVar conn.internalConnectionState
+                st <- STM.readTVar conn.internalConnectionState
+                STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = RollbackSent}
+              onRollbackProcessedTxn = do
+                -- (traceShow "onRollbackProcessedTxn" -> st) <- STM.readTVar conn.internalConnectionState
+                st <- STM.readTVar conn.internalConnectionState
+                if all statementSucceeded st.currentPipeline.pipelineStmts
+                  then
+                    STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = NeedNotRollback}
+                  else
+                    -- This is if ROLLBACK was cancelled or failed.
+                    -- The transaction will be in a failed state if that
+                    -- happens, but the way out of that is still to send
+                    -- another ROLLBACK.
+                    STM.writeTVar conn.internalConnectionState st {mustIssueRollbackBeforeNextCommand = MustSendRollback}
+          -- This uses the special CallerGuaranteesWeAreReadyForNewQuery value to
+          -- assert to `runPipelineInternal` the pipeline is clear (we drained the active
+          -- pipeline in the body of this very function) and avoid an infinite loop.
+          -- If the pipeline isn't ready yet (possible if a live thread left an orphaned query
+          -- with `timeout`, we just fall back to the STM-checking loop a few lines below where
+          -- we wait until the pipeline is ready)
+          when (isRight $ connectionReadyForNewPipeline st) $
+            join $
+              runPipelineInternal conn CallerGuaranteesWeAreReadyForNewQuery (pipelineExec_ "ROLLBACK") SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = onRollbackSentTxn, onPipelineConsumedTxn = onRollbackProcessedTxn}
 
   -- Different threads might be racing to send their pipelines,
   -- so we choose the winner with a mutex
@@ -1219,7 +1261,7 @@ waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f = do
       void $ timeout (1000 * intervalMs) $ STM.atomically $ do
         st <- STM.readTVar (internalConnectionState conn)
         when (isLeft $ connectionReadyForNewPipeline st) STM.retry
-      waitUntilPipelineIsReadyForNewQuery conn lockAcquireStm f
+      waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery lockAcquireStm f
     Right ret -> pure ret
 
 -- | Cancels any running statements in the current connection, including COPY, or returns if there
@@ -1319,7 +1361,7 @@ acquireOwnershipOfOrphanedQueries conn = do
             if queryOwner == thisThreadId then pure True else threadDoesNotExist queryOwner
           if mustTakeOwnership
             then do
-              STM.atomically $ STM.writeTVar (internalConnectionState conn) $ st {currentPipeline = PipelineState (map (\qs -> qs {queryOwner = thisThreadId}) st.currentPipeline.pipelineStmts) st.currentPipeline.onPipelineConsumed}
+              STM.atomically $ STM.writeTVar conn.internalConnectionState $ st {currentPipeline = PipelineState (map (\qs -> qs {queryOwner = thisThreadId}) st.currentPipeline.pipelineStmts) st.currentPipeline.onPipelineConsumed}
               let owner = map queryOwner activeQueries
               debugPrint $ "We (" ++ show thisThreadId ++ ") took ownership of the pipeline orphaned by " ++ show owner
               pure $ map queryIdentifier activeQueries
@@ -1454,19 +1496,21 @@ pipelineExecInternal qs =
 -- query results are consumed or an error occurs.
 -- Anything else is not officially supported by Hpgsql and may result in deadlocks or undefined behaviour.
 runPipeline :: HPgConnection -> Pipeline a -> IO a
-runPipeline conn pip = runPipelineInternal conn pip SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = pure (), onPipelineConsumedTxn = pure ()}
+runPipeline conn pip = runPipelineInternal conn WaitUntilPipelineReadyForNewQuery pip SendPipelineHooks {afterPipelineReadyForNewQuery = pure (), onMsgsSentTxn = pure (), onPipelineConsumedTxn = pure ()}
 
 -- | Sends a Pipeline coupled with an STM transaction that runs when
 -- the messages cross the userspace/kernel frontier (aka "are sent").
 runPipelineInternal ::
   HPgConnection ->
+  SendPipelineWaitSemantics ->
   Pipeline a ->
   SendPipelineHooks ->
   IO a
-runPipelineInternal conn (Pipeline queries run) sendPipelineHooks = do
+runPipelineInternal conn waitSemantics (Pipeline queries run) sendPipelineHooks = do
   qryIds <-
     sendPipeline
       conn
+      waitSemantics
       ( \st ->
           let computedPrepStmtName :: SingleQuery -> Either String (Maybe PreparedStatementName)
               computedPrepStmtName stmt = case stmt.preparedStmtHash of
@@ -1632,6 +1676,7 @@ withCopyInternal conn (lastAndInitNE . breakQueryIntoStatements -> (firstQueries
   qryIds <-
     sendPipeline
       conn
+      WaitUntilPipelineReadyForNewQuery
       ( \st ->
           let paramOidsAndValues = map ($ st.encodingContext) queryParams
            in Right
@@ -1863,7 +1908,7 @@ getNotification conn =
   -- This implementation blocks concurrency in some cases, but should be optimised
   -- for the most common case of no concurrency, and should be correct.
   getNonBlockingOr $
-    waitUntilPipelineIsReadyForNewQuery conn (pure ()) $ \() ->
+    waitUntilPipelineIsReadyForNewQuery conn WaitUntilPipelineReadyForNewQuery (pure ()) $ \() ->
       -- Another query might have filled our internal notification queue while we were
       -- draining, so check that first.
       getNonBlockingOr $
