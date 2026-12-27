@@ -162,7 +162,11 @@ convertExpr (HsQual {}) = unsupportedLanguageFeatureMsg "HsQual"
 convertExpr (HsLamCase {}) = unsupportedLanguageFeatureMsg "LambdaCase"
 convertExpr (HsRecSel {}) = unsupportedLanguageFeatureMsg "Record field selectors"
 #endif
+#if MIN_VERSION_ghc_lib_parser(9,14,0)
+convertExpr (HsHole {}) = unsupportedLanguageFeatureMsg "Unbound variables/holes"
+#else
 convertExpr (HsUnboundVar {}) = unsupportedLanguageFeatureMsg "Unbound variables/holes"
+#endif
 convertExpr (HsOverLabel {}) = unsupportedLanguageFeatureMsg "Overloaded labels"
 convertExpr (HsIPVar {}) = unsupportedLanguageFeatureMsg "Implicit parameters"
 convertExpr (HsLam {}) = unsupportedLanguageFeatureMsg "Lambda"
@@ -200,7 +204,7 @@ convertMatch (L _ (Match _ _ pats grhss)) = do
 convertGRHSs :: GRHSs GhcPs (LHsExpr GhcPs) -> Either String (TH.Body, [TH.Dec])
 convertGRHSs (GRHSs _ grhss localBinds) = do
   decs <- convertLocalBinds localBinds
-  body <- case grhss of
+  body <- case toList grhss of
     [L _ (GRHS _ [] (L _ e))] -> TH.NormalB <$> convertExpr e
     _ -> unsupportedLanguageFeatureMsg "Guarded case alternative"
   Right (body, decs)
@@ -274,11 +278,17 @@ convertPat (OrPat{}) = unsupportedLanguageFeatureMsg "OrPat in pattern matching"
 #endif
 
 convertConPatDetails :: RdrName -> HsConPatDetails GhcPs -> Either String TH.Pat
+#if MIN_VERSION_ghc_lib_parser(9,14,0)
+convertConPatDetails con (PrefixCon args) = do
+  args' <- traverse (\(L _ p) -> convertPat p) args
+  Right (TH.ConP (rdrToName con) [] args')
+#else
 convertConPatDetails con (PrefixCon tyArgs args) = do
   args' <- traverse (\(L _ p) -> convertPat p) args
   if null tyArgs
     then Right (TH.ConP (rdrToName con) [] args')
     else unsupportedLanguageFeatureMsg "Type applications in constructor patterns"
+#endif
 convertConPatDetails con (InfixCon (L _ l) (L _ r)) = do
   l' <- convertPat l
   r' <- convertPat r
@@ -353,8 +363,10 @@ convertHsLit (HsWord8Prim {}) = unsupportedLanguageFeatureMsg "HsWord8Prim liter
 convertHsLit (HsWord16Prim {}) = unsupportedLanguageFeatureMsg "HsWord16Prim literal"
 convertHsLit (HsWord32Prim {}) = unsupportedLanguageFeatureMsg "HsWord32Prim literal"
 convertHsLit (HsWord64Prim {}) = unsupportedLanguageFeatureMsg "HsWord64Prim literal"
+#if !MIN_VERSION_ghc_lib_parser(9,14,0)
 convertHsLit (HsInteger {}) = unsupportedLanguageFeatureMsg "HsInteger literal"
 convertHsLit (HsRat {}) = unsupportedLanguageFeatureMsg "HsRat literal"
+#endif
 
 convertOverLit :: HsOverLit GhcPs -> Either String TH.Lit
 convertOverLit ol = case ol_val ol of
@@ -400,8 +412,10 @@ convertType (HsStarTy{}) = unsupportedLanguageFeatureMsg "HsStarTy in a type"
 convertType (HsKindSig{}) = unsupportedLanguageFeatureMsg "HsKindSig in a type"
 convertType (HsSpliceTy{}) = unsupportedLanguageFeatureMsg "HsSpliceTy in a type"
 convertType (HsDocTy{}) = unsupportedLanguageFeatureMsg "HsDocTy in a type"
+#if !MIN_VERSION_ghc_lib_parser(9,14,0)
 convertType (HsBangTy{}) = unsupportedLanguageFeatureMsg "HsBangTy in a type"
 convertType (HsRecTy{}) = unsupportedLanguageFeatureMsg "HsRecTy in a type"
+#endif
 convertType (HsExplicitListTy{}) = unsupportedLanguageFeatureMsg "HsExplicitListTy in a type"
 convertType (HsExplicitTupleTy{}) = unsupportedLanguageFeatureMsg "HsExplicitTupleTy in a type"
 convertType (HsTyLit{}) = unsupportedLanguageFeatureMsg "HsTyLit in a type"
