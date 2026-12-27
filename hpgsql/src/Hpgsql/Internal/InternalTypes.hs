@@ -33,6 +33,7 @@ module Hpgsql.Internal.InternalTypes
 
     -- * Internal connection state types (moved to avoid cycles)
     InternalConnectionState (..),
+    MustRollbackState (..),
     PipelineState (..),
     WeakThreadId (..),
     QueryState (..),
@@ -48,6 +49,7 @@ module Hpgsql.Internal.InternalTypes
     Mutex (..),
     Pipeline (..),
     mkMutex,
+    statementSucceeded,
   )
 where
 
@@ -464,6 +466,15 @@ data QueryState = QueryState
 instance Show QueryState where
   show qs = show (qs.queryIdentifier, qs.queryText, qs.queryProtocol, if isJust qs.queryPrepStmtName then "Prepared" :: String else "Not prepared", qs.queryOwner, qs.responseMsgsState)
 
+statementSucceeded :: QueryState -> Bool
+statementSucceeded qs = case qs.responseMsgsState of
+  CommandCompleteReceived {} -> True
+  ReadyForQueryReceived (Right (_cmdComplete :: CommandComplete)) _rq -> True
+  _ -> False
+
+data MustRollbackState = NeedNotRollback | MustSendRollback | RollbackSent
+  deriving stock (Eq, Show)
+
 data InternalConnectionState = InternalConnectionState
   { nextQueryId :: !Integer,
     -- | We support only one pipeline sent to the backend at a time.
@@ -473,7 +484,7 @@ data InternalConnectionState = InternalConnectionState
     -- the invariant that `withTransaction` ensures the started transaction is no more
     -- regardless of what happens.
     -- When such a thing happens, this field is True.
-    mustIssueRollbackBeforeNextCommand :: !Bool,
+    mustIssueRollbackBeforeNextCommand :: !MustRollbackState,
     -- | How did we end up with a TQueue inside an object that
     -- is already a TVar? This is unnecessary and could live out of
     -- InternalConnectionState.
